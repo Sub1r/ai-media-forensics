@@ -929,7 +929,7 @@ def test_benchmark_perturbations_strip_metadata_and_resize() -> None:
     """Verify perturbation helpers strip EXIF/C2PA bytes and enforce max resize/compression."""
     from eval.benchmark import apply_perturbation, compute_condition_metrics
 
-    # Build a large 1600x1000 JPEG with EXIF and C2PA bytes
+    # Build a large 1600x1000 JPEG with EXIF and a real APP11 (0xFFEB) JUMBF/C2PA segment before SOS
     large = _make_natural_test_image(1600, 1000)
     exif = Image.Exif()
     exif[0x010F] = "Sony"
@@ -937,7 +937,10 @@ def test_benchmark_perturbations_strip_metadata_and_resize() -> None:
     exif[0x829A] = (1, 250)
     buf = io.BytesIO()
     large.save(buf, format="JPEG", quality=94, exif=exif.tobytes())
-    raw_with_meta = buf.getvalue() + b"\x00c2pa.claim\x00trainedAlgorithmicMedia\x00"
+    raw_jpeg = buf.getvalue()
+    app11_payload = b"JP\x00\x01\x00\x00\x00\x01jumb\x00\x00\x00\x10c2pa.claim\x00trainedAlgorithmicMedia\x00"
+    app11_segment = b"\xff\xeb" + struct.pack(">H", len(app11_payload) + 2) + app11_payload
+    raw_with_meta = raw_jpeg[:2] + app11_segment + raw_jpeg[2:]
 
     # 1. Original preserves metadata
     orig = apply_perturbation(raw_with_meta, "original", "sony.jpg")
@@ -1122,3 +1125,90 @@ def test_cloud_low_memory_caps_4000x3000_working_and_visual_resolutions(
     oversized = b"0" * (config.MAX_IMAGE_SIZE_BYTES + 1)
     with pytest.raises(ImageLoadError, match="20 MB"):
         load_image_from_bytes(oversized, "too_big.png")
+
+
+def _make_png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def test_stripped_png_compressed_idat_pixel_bytes_ignore_c2pa_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compressed PNG IDAT and JPEG SOS scan pixel streams matching AI/C2PA bytes never trigger Metadata/C2PA Declared."""
+    # 1. Craft a 100% valid stripped PNG whose compressed IDAT bytes literally contain
+    #    sdxl / c2pa / jumb / flux / trainedAlgorithmicMedia / Made with Google AI,
+    #    with ZERO metadata chunks (no tEXt, iTXt, zTXt, eXIf, or caBX).
+    width, height = 96, 64
+    token_row_seed = (
+        b"sdxl\x00c2pa\x00jumb\x00flux\x00trainedAlgorithmicMedia\x00Made with Google AI\x00"
+    )
+    row_len = width * 3
+    row_pixels = (token_row_seed * ((row_len // len(token_row_seed)) + 1))[:row_len]
+    raw_scanlines = (b"\x00" + row_pixels) * height
+    idat_payload = zlib.compress(raw_scanlines, level=0)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    stripped_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _make_png_chunk(b"IHDR", ihdr)
+        + _make_png_chunk(b"IDAT", idat_payload)
+        + _make_png_chunk(b"IEND", b"")
+    )
+
+    # Sanity check: the raw PNG file truly contains those raw byte substrings inside IDAT
+    assert b"sdxl" in stripped_png
+    assert b"trainedAlgorithmicMedia" in stripped_png
+
+    loaded_png = load_image_from_bytes(stripped_png, "stripped_idat_collision.png")
+    png_audit = forensics.audit_provenance_and_quality(loaded_png.image, stripped_png)
+
+    assert png_audit.has_c2pa_markers is False
+    assert png_audit.c2pa_assertions == []
+    assert png_audit.ai_software_signature is None
+    assert png_audit.provenance_state == "Unverified / Stripped Metadata"
+
+    # End-to-end analyze_frame with a low-AI mock classifier must NOT trigger Provenance Override
+    monkeypatch.setenv("CLOUD_LOW_MEMORY", "0")
+    low_model = _DummyVisionModel(ai_logit=-2.5, human_logit=2.5, id2label={0: "ai", 1: "hum"})
+    low_model.eval()
+    monkeypatch.setattr(
+        classifier,
+        "get_detector_bundle",
+        lambda model_id=config.DEFAULT_MODEL_ID: classifier.DetectorBundle(
+            model_id=model_id,
+            processor=_DummyProcessor(),
+            model=low_model,
+            device="cpu",
+        ),
+    )
+    monkeypatch.setattr("engine.analyzer.are_ensemble_models_cached", lambda ids: True)
+
+    report = analyze_frame(
+        loaded_png.image,
+        raw_bytes=stripped_png,
+        source_label="stripped_idat_collision.png",
+        include_visuals=False,
+        compute_heatmap=False,
+    )
+    assert report.verdict != "Likely AI-Generated (Metadata/C2PA Declared)"
+    assert report.quality_audit.provenance_state == "Unverified / Stripped Metadata"
+    assert not report.quality_audit.c2pa_assertions
+
+    # 2. Also verify bytes injected inside JPEG entropy scan (after SOS 0xFFDA, before EOI 0xFFD9)
+    #    are ignored, while genuine JPEG APP11 (0xFFEB) metadata IS detected.
+    natural = _make_natural_test_image(256, 256)
+    jbuf = io.BytesIO()
+    natural.save(jbuf, format="JPEG", quality=88)
+    jpeg_clean = jbuf.getvalue()
+    sos_idx = jpeg_clean.find(b"\xff\xda")
+    eoi_idx = jpeg_clean.rfind(b"\xff\xd9")
+    assert 0 < sos_idx < eoi_idx
+
+    jpeg_with_scan_tokens = (
+        jpeg_clean[:eoi_idx] + b"\x00sdxl\x00c2pa.claim\x00trainedAlgorithmicMedia" + jpeg_clean[eoi_idx:]
+    )
+    scan_audit = forensics.audit_provenance_and_quality(natural, jpeg_with_scan_tokens)
+    assert scan_audit.has_c2pa_markers is False
+    assert scan_audit.c2pa_assertions == []
+    assert scan_audit.provenance_state == "Unverified / Stripped Metadata"

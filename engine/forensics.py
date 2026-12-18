@@ -61,6 +61,22 @@ _XMP_BLOCK_RE = re.compile(rb"<x:xmpmeta\b.*?</x:xmpmeta>", re.IGNORECASE | re.D
 _PRINTABLE_ASCII_RE = re.compile(r"[ -~]{4,}")
 
 
+def _compile_token_pattern(token: str) -> re.Pattern[str]:
+    """Compile an alphanumeric-boundary-aware pattern so tokens never match mid-word."""
+    return re.compile(rf"(?<![a-z0-9]){re.escape(token.lower())}(?![a-z0-9])")
+
+
+_AI_ASSERTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (token, _compile_token_pattern(token)) for token in config.AI_PROVENANCE_ASSERTIONS
+)
+_CONTEXTUAL_AI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (token, _compile_token_pattern(token)) for token in config.CONTEXTUAL_AI_PROVENANCE_TOKENS
+)
+_C2PA_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    _compile_token_pattern(tok.decode("latin-1")) for tok in config.C2PA_MARKER_TOKENS
+)
+
+
 @dataclass(frozen=True)
 class FFTAnalysisResult:
     """Outputs of 2D FFT spectral and high-pass noise-residual inspection."""
@@ -547,14 +563,241 @@ def _extract_png_chunks(raw_bytes: bytes) -> tuple[dict[str, str], list[str], bo
     return chunks_meta, raw_texts, has_cabx_c2pa
 
 
+@dataclass(frozen=True)
+class _StructuredMetadataContainer:
+    """Extracted metadata-only segments (excluding IDAT/JPEG-SOS/WEBP-VP8 pixel streams)."""
+
+    text_bytes: bytes
+    c2pa_bytes: bytes
+    all_bytes: bytes
+    has_c2pa_box: bool
+
+
+def _decompress_zlib_bounded(data: bytes, max_bytes: int = 2_000_000) -> bytes:
+    """Safely decompress zlib metadata payload with a strict output size cap."""
+    try:
+        decomp = zlib.decompressobj()
+        return decomp.decompress(data, max_bytes)
+    except Exception:
+        return b""
+
+
+def _extract_png_metadata_segments(raw_bytes: bytes) -> _StructuredMetadataContainer:
+    """Extract only PNG tEXt/zTXt/iTXt/caBX/jumb/XMP payloads, skipping IDAT pixel streams."""
+    total = len(raw_bytes)
+    if total < 8 or not raw_bytes.startswith(_PNG_SIGNATURE):
+        return _StructuredMetadataContainer(b"", b"", b"", False)
+
+    text_segments: list[bytes] = []
+    c2pa_segments: list[bytes] = []
+    has_c2pa_box = False
+    pos = 8
+
+    while pos + 12 <= total:
+        length = struct.unpack_from(">I", raw_bytes, pos)[0]
+        chunk_type = raw_bytes[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        if data_end + 4 > total:
+            break
+
+        payload = raw_bytes[data_start:data_end]
+        pos = data_end + 4  # advance past 4-byte CRC
+
+        chunk_lower = chunk_type.lower()
+        if chunk_lower in (b"cabx", b"jumb", b"c2pa"):
+            has_c2pa_box = True
+            c2pa_segments.append(payload)
+        elif chunk_lower == b"text":
+            text_segments.append(payload)
+        elif chunk_lower == b"ztxt":
+            nul = payload.find(b"\x00")
+            if nul != -1 and nul + 2 <= len(payload):
+                text_segments.append(payload[:nul])
+                if payload[nul + 1] == 0:
+                    decompressed = _decompress_zlib_bounded(payload[nul + 2 :])
+                    if decompressed:
+                        text_segments.append(decompressed)
+        elif chunk_lower == b"itxt":
+            nul1 = payload.find(b"\x00")
+            if nul1 != -1 and nul1 + 3 <= len(payload):
+                text_segments.append(payload[:nul1])
+                comp_flag = payload[nul1 + 1]
+                comp_method = payload[nul1 + 2]
+                rest = payload[nul1 + 3 :]
+                nul2 = rest.find(b"\x00")
+                if nul2 != -1:
+                    rest2 = rest[nul2 + 1 :]
+                    nul3 = rest2.find(b"\x00")
+                    if nul3 != -1:
+                        text_payload = rest2[nul3 + 1 :]
+                        if comp_flag == 1 and comp_method == 0:
+                            decompressed = _decompress_zlib_bounded(text_payload)
+                            if decompressed:
+                                text_segments.append(decompressed)
+                        else:
+                            text_segments.append(text_payload)
+        elif chunk_lower == b"exif":
+            # Raw TIFF bytes are decoded via Pillow/exifread; extract only embedded XMP XML if any
+            for xmp_match in _XMP_BLOCK_RE.finditer(payload):
+                text_segments.append(xmp_match.group(0))
+        # Explicitly skip IDAT and non-metadata chunks (IHDR, PLTE, sRGB, iCCP, etc.)
+
+        if chunk_type == b"IEND":
+            break
+
+    text_bytes = b"\n".join(text_segments)
+    c2pa_bytes = b"\n".join(c2pa_segments)
+    all_bytes = b"\n".join(s for s in (text_bytes, c2pa_bytes) if s)
+    return _StructuredMetadataContainer(text_bytes, c2pa_bytes, all_bytes, has_c2pa_box)
+
+
+def _extract_jpeg_metadata_segments(raw_bytes: bytes) -> _StructuredMetadataContainer:
+    """Walk JPEG markers before SOS (0xFFDA) and return only APP/COM metadata payloads."""
+    total = len(raw_bytes)
+    if total < 4 or not raw_bytes.startswith(b"\xff\xd8"):
+        return _StructuredMetadataContainer(b"", b"", b"", False)
+
+    text_segments: list[bytes] = []
+    c2pa_segments: list[bytes] = []
+    app11_reassembled: list[bytes] = []
+    has_c2pa_box = False
+    pos = 2
+
+    while pos < total:
+        if raw_bytes[pos] != 0xFF:
+            break
+        while pos < total and raw_bytes[pos] == 0xFF:
+            pos += 1
+        if pos >= total:
+            break
+        marker = raw_bytes[pos]
+        pos += 1
+
+        if marker == 0x00:
+            continue
+        # Stop immediately at Start of Scan (0xDA) or End of Image (0xD9) so
+        # compressed entropy-coded scan pixel bytes are NEVER scanned.
+        if marker in (0xD9, 0xDA):
+            break
+        # Standalone markers without length field (SOI, RST0-7, TEM)
+        if marker == 0x01 or (0xD0 <= marker <= 0xD8):
+            continue
+
+        if pos + 2 > total:
+            break
+        seg_len = struct.unpack_from(">H", raw_bytes, pos)[0]
+        if seg_len < 2 or pos + seg_len > total:
+            break
+        payload = raw_bytes[pos + 2 : pos + seg_len]
+        pos += seg_len
+
+        if marker == 0xFE:  # COM comment
+            text_segments.append(payload)
+        elif marker == 0xEB:  # APP11 (JPEG XT / JUMBF / C2PA box container)
+            c2pa_segments.append(payload)
+            if payload.startswith(b"JP") and len(payload) > 8:
+                app11_reassembled.append(payload[8:])
+            else:
+                app11_reassembled.append(payload)
+            lower_p = payload.lower()
+            if b"jumb" in lower_p or b"c2pa" in lower_p:
+                has_c2pa_box = True
+        elif marker == 0xE1:  # APP1 (EXIF or XMP)
+            if payload.startswith(b"Exif\x00\x00"):
+                # EXIF tags are decoded cleanly via Pillow/exifread; keep only XML XMP if embedded
+                for xmp_match in _XMP_BLOCK_RE.finditer(payload):
+                    text_segments.append(xmp_match.group(0))
+            else:
+                text_segments.append(payload)
+        elif marker == 0xE2:  # APP2 (skip binary ICC_PROFILE LUT tables)
+            if not payload.startswith(b"ICC_PROFILE\x00"):
+                text_segments.append(payload)
+        elif 0xE3 <= marker <= 0xEF:
+            text_segments.append(payload)
+
+    if len(app11_reassembled) > 1:
+        c2pa_segments.append(b"".join(app11_reassembled))
+
+    text_bytes = b"\n".join(text_segments)
+    c2pa_bytes = b"\n".join(c2pa_segments)
+    all_bytes = b"\n".join(s for s in (text_bytes, c2pa_bytes) if s)
+    return _StructuredMetadataContainer(text_bytes, c2pa_bytes, all_bytes, has_c2pa_box)
+
+
+def _extract_webp_metadata_segments(raw_bytes: bytes) -> _StructuredMetadataContainer:
+    """Walk RIFF WEBP chunks and keep only XMP/C2PA/JUMB metadata (never VP8/VP8L/ALPH pixels)."""
+    total = len(raw_bytes)
+    if total < 12 or raw_bytes[:4] != b"RIFF" or raw_bytes[8:12] != b"WEBP":
+        return _StructuredMetadataContainer(b"", b"", b"", False)
+
+    text_segments: list[bytes] = []
+    c2pa_segments: list[bytes] = []
+    has_c2pa_box = False
+    pos = 12
+
+    while pos + 8 <= total:
+        fourcc = raw_bytes[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", raw_bytes, pos + 4)[0]
+        data_start = pos + 8
+        data_end = data_start + chunk_size
+        if data_end > total:
+            break
+        payload = raw_bytes[data_start:data_end]
+        pos = data_end + (chunk_size & 1)
+
+        if fourcc in (b"C2PA", b"JUMB"):
+            has_c2pa_box = True
+            c2pa_segments.append(payload)
+        elif fourcc == b"XMP ":
+            text_segments.append(payload)
+        elif fourcc == b"EXIF":
+            for xmp_match in _XMP_BLOCK_RE.finditer(payload):
+                text_segments.append(xmp_match.group(0))
+
+    text_bytes = b"\n".join(text_segments)
+    c2pa_bytes = b"\n".join(c2pa_segments)
+    all_bytes = b"\n".join(s for s in (text_bytes, c2pa_bytes) if s)
+    return _StructuredMetadataContainer(text_bytes, c2pa_bytes, all_bytes, has_c2pa_box)
+
+
+def _extract_structured_metadata(raw_bytes: bytes | None) -> _StructuredMetadataContainer:
+    """Extract container-verified metadata segments without touching compressed pixel streams."""
+    if not raw_bytes:
+        return _StructuredMetadataContainer(b"", b"", b"", False)
+
+    if raw_bytes.startswith(_PNG_SIGNATURE):
+        return _extract_png_metadata_segments(raw_bytes)
+    if raw_bytes.startswith(b"\xff\xd8"):
+        return _extract_jpeg_metadata_segments(raw_bytes)
+    if raw_bytes[:4] == b"RIFF" and len(raw_bytes) >= 12 and raw_bytes[8:12] == b"WEBP":
+        return _extract_webp_metadata_segments(raw_bytes)
+
+    # Standalone XML XMP packet or JUMBF box passed directly
+    head_lower = raw_bytes[:512].lower()
+    if b"<x:xmpmeta" in head_lower:
+        xmp_segs = [m.group(0) for m in _XMP_BLOCK_RE.finditer(raw_bytes)]
+        joined = b"\n".join(xmp_segs)
+        return _StructuredMetadataContainer(joined, b"", joined, False)
+    if raw_bytes.startswith(b"jumb") or (len(raw_bytes) >= 8 and raw_bytes[4:8].lower() == b"jumb"):
+        return _StructuredMetadataContainer(b"", raw_bytes, raw_bytes, True)
+
+    return _StructuredMetadataContainer(b"", b"", b"", False)
+
+
 def _extract_xmp_metadata(raw_bytes: bytes | None) -> tuple[dict[str, str], list[str]]:
     """Extract readable fields and text from embedded XMP packets across JPEG/PNG/WEBP."""
     if not raw_bytes:
         return {}, []
 
+    container = _extract_structured_metadata(raw_bytes)
+    scan_bytes = container.all_bytes
+    if not scan_bytes:
+        return {}, []
+
     xmp_meta: dict[str, str] = {}
     xmp_texts: list[str] = []
-    for match in _XMP_BLOCK_RE.finditer(raw_bytes):
+    for match in _XMP_BLOCK_RE.finditer(scan_bytes):
         block = match.group(0).decode("utf-8", errors="ignore")
         xmp_texts.append(block)
         for tag in (
@@ -658,23 +901,80 @@ def _extract_exif_dict(
     return ordered, extra_texts, has_cabx
 
 
+def _decode_metadata_text(raw_segment: bytes) -> str:
+    """Decode structured metadata bytes cleanly, handling UTF-16LE JUMBF/EXIF when present."""
+    if not raw_segment:
+        return ""
+    parts = [raw_segment.decode("latin-1", errors="ignore").lower()]
+    lower_raw = raw_segment.lower()
+    if (
+        b"\x00g\x00o\x00o\x00g\x00l\x00e" in lower_raw
+        or b"c\x002\x00p\x00a" in lower_raw
+        or b"\x00j\x00u\x00m\x00b" in lower_raw
+    ):
+        parts.append(raw_segment.decode("utf-16-le", errors="ignore").lower())
+    return "\n".join(parts)
+
+
 def _detect_c2pa_markers(
     image: Image.Image,
     raw_bytes: bytes | None,
     has_cabx: bool = False,
+    metadata_container: _StructuredMetadataContainer | None = None,
 ) -> bool:
-    """Check raw file bytes, PNG caBX boxes, or metadata chunks for C2PA / JUMBF markers."""
+    """Check structured metadata chunks, PNG caBX/JPEG APP11 boxes, and info fields for C2PA/JUMBF."""
     if has_cabx:
         return True
 
-    if raw_bytes:
-        lower_bytes = raw_bytes.lower()
-        if any(token in lower_bytes for token in config.C2PA_MARKER_TOKENS):
+    container = (
+        metadata_container
+        if metadata_container is not None
+        else _extract_structured_metadata(raw_bytes)
+    )
+    if container.has_c2pa_box:
+        return True
+
+    if container.c2pa_bytes:
+        lower_c2pa = container.c2pa_bytes.lower()
+        if any(token in lower_c2pa for token in config.C2PA_MARKER_TOKENS):
+            return True
+
+    if container.text_bytes:
+        text_lower = _decode_metadata_text(container.text_bytes)
+        if any(pattern.search(text_lower) for pattern in _C2PA_TEXT_PATTERNS):
             return True
 
     for key, val in (image.info or {}).items():
-        combined = f"{key} {val}".lower().encode("utf-8", errors="ignore")
-        if any(token in combined for token in config.C2PA_MARKER_TOKENS):
+        if str(key).lower() in ("exif", "icc_profile"):
+            continue
+        val_str = val.decode("utf-8", errors="ignore") if isinstance(val, (bytes, bytearray)) else str(val)
+        combined = f"{key} {val_str}".lower()
+        if any(pattern.search(combined) for pattern in _C2PA_TEXT_PATTERNS):
+            return True
+    return False
+
+
+def _matches_ai_token(
+    token: str,
+    pattern: re.Pattern[str],
+    text_lower: str,
+    c2pa_lower: str,
+    c2pa_bytes: bytes,
+) -> bool:
+    """Match AI token safely in decoded metadata text or structured C2PA/JUMBF containers."""
+    if pattern.search(text_lower):
+        return True
+    if not c2pa_lower:
+        return False
+    if pattern.search(c2pa_lower):
+        return True
+    # Inside CBOR/JUMBF containers, strings are preceded by a CBOR length byte (e.g. 0x60+L)
+    if len(token) >= 8 and token in c2pa_lower:
+        return True
+    encoded = token.encode("utf-8")
+    if len(encoded) <= 23:
+        cbor_prefix = bytes([0x60 + len(encoded)])
+        if cbor_prefix + encoded in c2pa_bytes.lower():
             return True
     return False
 
@@ -685,23 +985,24 @@ def _detect_ai_provenance_assertions(
     raw_bytes: bytes | None,
     has_c2pa_markers: bool,
     has_camera_exif: bool,
+    metadata_container: _StructuredMetadataContainer | None = None,
 ) -> tuple[list[str], str | None]:
-    """Scan all parsed chunks, XMP, C2PA/JUMBF boxes, and raw bytes for AI assertions."""
+    """Scan parsed EXIF/XMP/PNG text chunks and C2PA/JUMBF boxes for AI assertions (never pixel streams)."""
     corpus_parts: list[str] = []
     for k, v in exif_metadata.items():
         corpus_parts.append(f"{k}: {v}")
     corpus_parts.extend(extra_texts)
 
-    raw_text_utf8 = ""
-    raw_text_utf16 = ""
-    if raw_bytes:
-        raw_text_utf8 = raw_bytes.decode("latin-1", errors="ignore").lower()
-        # JUMBF/EXIF occasionally store UTF-16LE strings
-        if b"\x00g\x00o\x00o\x00g\x00l\x00e" in raw_bytes.lower() or b"c\x002\x00p\x00a" in raw_bytes.lower():
-            raw_text_utf16 = raw_bytes.decode("utf-16-le", errors="ignore").lower()
+    container = (
+        metadata_container
+        if metadata_container is not None
+        else _extract_structured_metadata(raw_bytes)
+    )
+    if container.text_bytes:
+        corpus_parts.append(_decode_metadata_text(container.text_bytes))
 
-    parsed_lower = "\n".join(corpus_parts).lower()
-    full_lower = f"{parsed_lower}\n{raw_text_utf8}\n{raw_text_utf16}"
+    text_lower = "\n".join(corpus_parts).lower()
+    c2pa_lower = _decode_metadata_text(container.c2pa_bytes) if container.c2pa_bytes else ""
 
     matched: list[str] = []
     seen_lower: set[str] = set()
@@ -712,9 +1013,9 @@ def _detect_ai_provenance_assertions(
             seen_lower.add(key)
             matched.append(label)
 
-    # 1. Explicit AI provenance / generator assertions anywhere in metadata or binary containers
-    for token in config.AI_PROVENANCE_ASSERTIONS:
-        if token in full_lower:
+    # 1. Explicit AI provenance / generator assertions inside structured metadata or C2PA boxes
+    for token, pattern in _AI_ASSERTION_PATTERNS:
+        if _matches_ai_token(token, pattern, text_lower, c2pa_lower, container.c2pa_bytes):
             _add_match(token)
 
     # 2. Diffusion parameter prompt markers in PNG/metadata text (e.g., Automatic1111/ComfyUI)
@@ -727,8 +1028,8 @@ def _detect_ai_provenance_assertions(
 
     # 3. Contextual tokens (e.g., "Google LLC" inside C2PA/JUMBF without physical camera EXIF)
     if has_c2pa_markers or not has_camera_exif:
-        for ctx_token in config.CONTEXTUAL_AI_PROVENANCE_TOKENS:
-            if ctx_token in full_lower:
+        for ctx_token, pattern in _CONTEXTUAL_AI_PATTERNS:
+            if _matches_ai_token(ctx_token, pattern, text_lower, c2pa_lower, container.c2pa_bytes):
                 context_note = f"{ctx_token} (C2PA/metadata)" if has_c2pa_markers else ctx_token
                 _add_match(context_note)
 
@@ -819,13 +1120,20 @@ def audit_provenance_and_quality(
         and (has_photo_settings or len(exif_metadata) >= 3)
     )
 
-    has_c2pa_markers = _detect_c2pa_markers(image, raw_bytes, has_cabx=has_cabx)
+    metadata_container = _extract_structured_metadata(raw_bytes)
+    has_c2pa_markers = _detect_c2pa_markers(
+        image,
+        raw_bytes=None,
+        has_cabx=has_cabx,
+        metadata_container=metadata_container,
+    )
     c2pa_assertions, ai_software_signature = _detect_ai_provenance_assertions(
         exif_metadata=exif_metadata,
         extra_texts=extra_texts,
-        raw_bytes=raw_bytes,
+        raw_bytes=None,
         has_c2pa_markers=has_c2pa_markers,
         has_camera_exif=has_camera_exif,
+        metadata_container=metadata_container,
     )
 
     # Clear camera flag if AI provenance explicitly overrides metadata
