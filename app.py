@@ -7,10 +7,9 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from huggingface_hub import try_to_load_from_cache
 
 import config
-from engine.analyzer import analyze_frame
-from engine.classifier import are_ensemble_models_cached
 from engine.schemas import ForensicReport
 from utils.image_loader import (
     ImageLoadError,
@@ -62,6 +61,19 @@ def _quick_pill_meta(status: str) -> tuple[str, str]:
     return "pill-neutral", "•"
 
 
+def _are_models_cached_fast(model_ids: tuple[str, ...]) -> bool:
+    """Check local Hugging Face cache without importing torch/transformers at startup."""
+    for mid in model_ids:
+        try:
+            if not isinstance(
+                try_to_load_from_cache(repo_id=mid, filename="config.json"), str
+            ):
+                return False
+        except Exception:
+            return False
+    return True
+
+
 def _render_sidebar() -> None:
     with st.sidebar:
         st.markdown("### Verification Pipeline")
@@ -76,7 +88,7 @@ def _render_sidebar() -> None:
         st.markdown("### Model Ensemble Status")
         for mid in config.ENSEMBLE_MODEL_IDS:
             st.caption(f"• `{mid}`")
-        if are_ensemble_models_cached(config.ENSEMBLE_MODEL_IDS):
+        if _are_models_cached_fast(config.ENSEMBLE_MODEL_IDS):
             st.success("Ensemble weights cached locally.")
         else:
             st.info(
@@ -92,8 +104,16 @@ def _render_sidebar() -> None:
         )
 
 
+@st.cache_resource(show_spinner=False)
+def _cache_detector_resource(model_id: str):
+    """Hold loaded Hugging Face detector bundle in Streamlit's resource cache on scan."""
+    from engine.classifier import get_detector_bundle
+
+    return get_detector_bundle(model_id)
+
+
 def _run_forensic_pipeline(loaded: LoadedImage) -> None:
-    ensemble_cached = are_ensemble_models_cached(config.ENSEMBLE_MODEL_IDS)
+    ensemble_cached = _are_models_cached_fast(config.ENSEMBLE_MODEL_IDS)
 
     with st.status(
         "Running Multi-Signal Forensic Analysis...", expanded=True
@@ -115,6 +135,15 @@ def _run_forensic_pipeline(loaded: LoadedImage) -> None:
                 step_log.markdown(
                     "\n".join(f"- {html.escape(step)}" for step in logged_steps)
                 )
+
+        from engine.analyzer import analyze_frame
+
+        # Ensure loaded models stay pinned in Streamlit's @st.cache_resource only when scanning
+        for mid in config.ENSEMBLE_MODEL_IDS:
+            try:
+                _cache_detector_resource(mid)
+            except Exception:
+                pass
 
         report = analyze_frame(
             loaded.image,
