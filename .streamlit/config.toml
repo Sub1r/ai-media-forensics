@@ -7,8 +7,8 @@ textColor = "#0F172A"
 font = "sans serif"
 
 [server]
+headless = true
 maxUploadSize = 20
-headless = false
 
 [browser]
 gatherUsageStats = false
