@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import re
 from dataclasses import dataclass, field
@@ -57,6 +58,7 @@ class ClassifierOutput:
     model_id: str
     aspect_ratio: float = 1.0
     aspect_tiling_applied: bool = False
+    low_memory_mode: bool = False
     ensemble_disagreement: float = 0.0
     model_diagnostics: list[ModelDiagnostic] = field(default_factory=list)
     model_breakdown: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -87,12 +89,19 @@ def _select_device() -> str:
     return "cpu"
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=2)
 def _load_cached_bundle(model_id: str) -> DetectorBundle:
     with _MODEL_LOAD_LOCK:
+        low_mem = config.is_cloud_low_memory()
+        if low_mem:
+            torch.set_num_threads(2)
+
         device = _select_device()
         processor = AutoImageProcessor.from_pretrained(model_id)
-        model = AutoModelForImageClassification.from_pretrained(model_id)
+        load_kwargs: dict[str, Any] = {}
+        if low_mem:
+            load_kwargs["low_cpu_mem_usage"] = True
+        model = AutoModelForImageClassification.from_pretrained(model_id, **load_kwargs)
         model.eval()
         model.to(device)
         for param in model.parameters():
@@ -113,9 +122,9 @@ def get_detector_bundle(model_id: str = config.DEFAULT_MODEL_ID) -> DetectorBund
 def _resolve_ensemble_bundles(
     primary_model_id: str = config.DEFAULT_MODEL_ID,
 ) -> list[DetectorBundle]:
-    """Load the 2-model ensemble with graceful fallback if a secondary model cannot load."""
+    """Load active detector(s) respecting Cloud Low-Memory Mode and graceful fallback."""
     if primary_model_id == config.DEFAULT_MODEL_ID:
-        candidate_ids = config.ENSEMBLE_MODEL_IDS
+        candidate_ids = config.get_active_model_ids()
     else:
         candidate_ids = (primary_model_id,)
 
@@ -475,6 +484,31 @@ def _build_heatmap_overlay(
     return Image.fromarray(blended, mode="RGB"), hotspot_coverage, peak_region
 
 
+def _build_crop_score_saliency_map(
+    original_image: Image.Image,
+    views: list[AspectView],
+    view_scores: list[float],
+    grid_size: int = 112,
+) -> np.ndarray:
+    """Build a zero-autograd spatial saliency grid directly from multi-crop AI scores."""
+    w, h = max(1, original_image.width), max(1, original_image.height)
+    acc = np.zeros((grid_size, grid_size), dtype=np.float32)
+    weight_acc = np.zeros((grid_size, grid_size), dtype=np.float32)
+
+    for view, score in zip(views, view_scores):
+        x0, y0, x1, y1 = view.box
+        sx0 = max(0, min(grid_size - 1, int(round((x0 / w) * grid_size))))
+        sy0 = max(0, min(grid_size - 1, int(round((y0 / h) * grid_size))))
+        sx1 = max(sx0 + 1, min(grid_size, int(round((x1 / w) * grid_size))))
+        sy1 = max(sy0 + 1, min(grid_size, int(round((y1 / h) * grid_size))))
+
+        weight = 1.0 if view.role == "detail" else 0.35
+        acc[sy0:sy1, sx0:sx1] += float(score) * weight
+        weight_acc[sy0:sy1, sx0:sx1] += weight
+
+    return acc / np.maximum(weight_acc, 1e-6)
+
+
 def is_opposing_model_conflict(model_scores: list[float]) -> bool:
     """Return True only when ensemble models cross opposing sides or diverge >60%.
 
@@ -501,8 +535,9 @@ def predict_with_attribution(
     *,
     compute_heatmap: bool = True,
 ) -> ClassifierOutput:
-    """Run batched multi-crop 2-model ensemble inference with optional saliency heatmap."""
+    """Run aspect-safe multi-crop vision inference with memory-aware batching and attribution."""
     rgb_image = image.convert("RGB")
+    low_mem = config.is_cloud_low_memory()
     bundles = _resolve_ensemble_bundles(primary_model_id=model_id)
 
     views, aspect_ratio, aspect_tiling_applied = _prepare_aspect_safe_views(rgb_image)
@@ -521,20 +556,31 @@ def predict_with_attribution(
     best_model_score = -1.0
     best_view_idx = 0
     best_view_score = -1.0
+    chunk_size = config.CLOUD_MINI_BATCH_SIZE if low_mem else len(view_images)
 
     for bundle in bundles:
-        batch_tensor = _preprocess_batch(bundle.processor, view_images).to(bundle.device)
-        with torch.inference_mode():
-            outputs = bundle.model(pixel_values=batch_tensor)
-            logits = outputs.logits
-
-        num_classes = int(logits.shape[-1])
         id2label = getattr(getattr(bundle.model, "config", None), "id2label", {}) or {}
-        ai_idx, _, label_map = resolve_class_indices(id2label, num_classes)
-        ai_label_str = f"{ai_idx}:{label_map[ai_idx]}"
+        view_ai_probs: list[float] = []
+        ai_label_str = ""
 
-        probs = torch.softmax(logits, dim=-1).cpu().numpy()
-        view_ai_probs = [float(probs[i, ai_idx]) for i in range(len(views))]
+        for start in range(0, len(view_images), max(1, chunk_size)):
+            chunk_imgs = view_images[start : start + max(1, chunk_size)]
+            batch_tensor = _preprocess_batch(bundle.processor, chunk_imgs).to(bundle.device)
+            with torch.inference_mode():
+                outputs = bundle.model(pixel_values=batch_tensor)
+                logits = outputs.logits
+
+            num_classes = int(logits.shape[-1])
+            ai_idx, _, label_map = resolve_class_indices(id2label, num_classes)
+            ai_label_str = f"{ai_idx}:{label_map[ai_idx]}"
+            probs = torch.softmax(logits.detach(), dim=-1).cpu().numpy()
+            view_ai_probs.extend(float(probs[i, ai_idx]) for i in range(len(chunk_imgs)))
+
+            del batch_tensor, outputs, logits, probs
+
+        if low_mem:
+            gc.collect()
+
         global_probs = [view_ai_probs[i] for i in global_indices]
         detail_probs = [view_ai_probs[i] for i in detail_indices]
 
@@ -584,7 +630,14 @@ def predict_with_attribution(
     )
     predicted_label = "artificial" if ensemble_ai >= 0.50 else "human"
 
-    # Compute saliency attribution only when requested and ensemble AI >= 35%
+    averaged_patches = {
+        name: round(float(np.mean(vals)), 4)
+        for name, vals in patch_scores_out.items()
+        if vals
+    }
+
+    # Compute attribution only when requested and ensemble AI >= 35%.
+    # In Cloud Low-Memory Mode, project crop scores onto a zero-autograd spatial map.
     if not compute_heatmap:
         heatmap_image: Image.Image | None = None
         hotspot_coverage = 0.0
@@ -593,6 +646,17 @@ def predict_with_attribution(
         heatmap_image = rgb_image.copy()
         hotspot_coverage = 0.0
         peak_region = "No significant AI trigger regions"
+    elif low_mem:
+        crop_scores_ordered = [averaged_patches.get(name, ensemble_ai) for name in view_names]
+        saliency_map = _build_crop_score_saliency_map(
+            rgb_image, views, crop_scores_ordered
+        )
+        heatmap_image, hotspot_coverage, peak_region = _build_heatmap_overlay(
+            rgb_image,
+            saliency_map,
+            ai_score=ensemble_ai,
+            patch_box=None,
+        )
     else:
         center_global_idx = global_indices[len(global_indices) // 2] if global_indices else 0
         models_conflict = is_opposing_model_conflict(ai_values)
@@ -607,11 +671,6 @@ def predict_with_attribution(
             patch_box=view_boxes[saliency_view_idx],
         )
 
-    averaged_patches = {
-        name: round(float(np.mean(vals)), 4)
-        for name, vals in patch_scores_out.items()
-        if vals
-    }
     ensemble_label = " + ".join(b.model_id for b in bundles)
 
     return ClassifierOutput(
@@ -628,6 +687,7 @@ def predict_with_attribution(
         model_id=ensemble_label,
         aspect_ratio=aspect_ratio,
         aspect_tiling_applied=aspect_tiling_applied,
+        low_memory_mode=low_mem,
         ensemble_disagreement=round(ensemble_disagreement, 4),
         model_diagnostics=model_diagnostics,
         model_breakdown=model_breakdown,

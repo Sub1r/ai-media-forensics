@@ -64,9 +64,9 @@ def analyze_frame(
 
     normalized_img = normalize_image(image)
 
-    # Step 1: Check/prepare pretrained vision model ensemble
+    # Step 1: Check/prepare pretrained vision model(s)
     cached = (
-        are_ensemble_models_cached(config.ENSEMBLE_MODEL_IDS)
+        are_ensemble_models_cached(config.get_active_model_ids())
         if model_id == config.DEFAULT_MODEL_ID
         else is_model_cached(model_id)
     )

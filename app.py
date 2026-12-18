@@ -86,14 +86,16 @@ def _render_sidebar() -> None:
         st.divider()
 
         st.markdown("### Model Ensemble Status")
-        for mid in config.ENSEMBLE_MODEL_IDS:
+        active_ids = config.get_active_model_ids()
+        for mid in active_ids:
             st.caption(f"• `{mid}`")
-        if _are_models_cached_fast(config.ENSEMBLE_MODEL_IDS):
-            st.success("Ensemble weights cached locally.")
+        if config.is_cloud_low_memory():
+            st.caption("Runtime Profile: Cloud Low-Memory Mode (Single Backbone)")
+        if _are_models_cached_fast(active_ids):
+            st.success("Model weights cached locally.")
         else:
             st.info(
-                "First scan downloads any uncached Hugging Face detector weights and caches them locally "
-                "(gracefully falls back if a secondary model is unreachable)."
+                "First scan downloads any uncached Hugging Face detector weights and caches them locally."
             )
 
         st.divider()
@@ -113,7 +115,8 @@ def _cache_detector_resource(model_id: str):
 
 
 def _run_forensic_pipeline(loaded: LoadedImage) -> None:
-    ensemble_cached = _are_models_cached_fast(config.ENSEMBLE_MODEL_IDS)
+    active_ids = config.get_active_model_ids()
+    ensemble_cached = _are_models_cached_fast(active_ids)
 
     with st.status(
         "Running Multi-Signal Forensic Analysis...", expanded=True
@@ -138,8 +141,8 @@ def _run_forensic_pipeline(loaded: LoadedImage) -> None:
 
         from engine.analyzer import analyze_frame
 
-        # Ensure loaded models stay pinned in Streamlit's @st.cache_resource only when scanning
-        for mid in config.ENSEMBLE_MODEL_IDS:
+        # Ensure active model(s) stay pinned in Streamlit's @st.cache_resource only when scanning
+        for mid in active_ids:
             try:
                 _cache_detector_resource(mid)
             except Exception:
@@ -280,7 +283,11 @@ def _render_technical_breakdown_section(report: ForensicReport) -> None:
         aspect_ratio = v_details.get("aspect_ratio")
         aspect_tiled = bool(v_details.get("aspect_tiling_applied", False))
         opposing_conflict = bool(v_details.get("opposing_conflict", False))
+        low_mem_active = bool(v_details.get("low_memory_mode", config.is_cloud_low_memory()))
         dis_pct = report.ensemble_disagreement * 100.0
+
+        if low_mem_active:
+            st.info("Runtime Profile: Cloud Low-Memory Mode (Single Backbone)")
 
         d1, d2, d3, d4 = st.columns(4)
         d1.metric("Internal Verdict", report.verdict)

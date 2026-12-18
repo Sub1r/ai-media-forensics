@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import sys
+from pathlib import Path
+
 APP_TITLE = "AI Media Forensics Studio"
 APP_SUBTITLE = (
     "Explainable multi-signal visual verification combining a multi-crop vision ensemble, "
@@ -13,10 +17,33 @@ APP_VERSION = "1.1.0"
 DEFAULT_MODEL_ID = "Organika/sdxl-detector"
 SECONDARY_MODEL_ID = "Ateeqq/ai-vs-human-image-detector"
 ENSEMBLE_MODEL_IDS: tuple[str, ...] = (DEFAULT_MODEL_ID, SECONDARY_MODEL_ID)
+CLOUD_LOW_MEMORY_MODEL_ID = SECONDARY_MODEL_ID
+CLOUD_MINI_BATCH_SIZE = 2
 ENSEMBLE_BASE_WEIGHTS: dict[str, float] = {
     DEFAULT_MODEL_ID: 0.50,
     SECONDARY_MODEL_ID: 0.50,
 }
+
+
+def is_cloud_low_memory() -> bool:
+    """Detect Streamlit Cloud or explicit CLOUD_LOW_MEMORY flag for ~1 GB RAM safety."""
+    env_flag = os.getenv("CLOUD_LOW_MEMORY", "").strip().lower()
+    if env_flag in ("1", "true", "yes", "on"):
+        return True
+    if env_flag in ("0", "false", "no", "off"):
+        return False
+    if os.getenv("STREAMLIT_SHARING_MODE"):
+        return True
+    if sys.platform.startswith("linux") and Path("/mount/src").exists():
+        return True
+    return False
+
+
+def get_active_model_ids() -> tuple[str, ...]:
+    """Return the active Hugging Face detector IDs for the current runtime memory profile."""
+    if is_cloud_low_memory():
+        return (CLOUD_LOW_MEMORY_MODEL_ID,)
+    return ENSEMBLE_MODEL_IDS
 
 MODEL_INPUT_SIZE: tuple[int, int] = (224, 224)
 MULTI_CROP_SIZE = 512

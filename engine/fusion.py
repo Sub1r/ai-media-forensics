@@ -95,8 +95,13 @@ def _neural_signal_from_output(
             f"({coverage_pct:.0f}% frame salience)."
         )
 
+    detector_label = (
+        "Single-backbone multi-crop detector"
+        if (clf_output.low_memory_mode or len(clf_output.model_diagnostics) == 1)
+        else "Aspect-safe multi-crop ensemble"
+    )
     summary = (
-        f"Aspect-safe multi-crop ensemble estimates {pct:.1f}% synthetic likelihood. "
+        f"{detector_label} estimates {pct:.1f}% synthetic likelihood. "
         f"{attribution_note}"
     )
     if models_conflict:
@@ -124,6 +129,7 @@ def _neural_signal_from_output(
             "raw_scores": clf_output.raw_scores,
             "aspect_ratio": clf_output.aspect_ratio,
             "aspect_tiling_applied": clf_output.aspect_tiling_applied,
+            "low_memory_mode": clf_output.low_memory_mode,
             "ensemble_disagreement": round(disagreement, 4),
             "opposing_conflict": models_conflict,
             "model_breakdown": clf_output.model_breakdown,

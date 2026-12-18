@@ -987,3 +987,71 @@ def test_benchmark_perturbations_strip_metadata_and_resize() -> None:
     )
     assert single_cls_metrics["roc_auc"] is None
     assert single_cls_metrics["decisive_accuracy_pct"] == 100.0
+
+
+def test_cloud_low_memory_mode_single_backbone_minibatch_and_zero_autograd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLOUD_LOW_MEMORY=1 loads only Ateeqq, mini-batches crops, skips autograd, and returns valid heatmap."""
+    monkeypatch.setenv("CLOUD_LOW_MEMORY", "1")
+    assert config.is_cloud_low_memory() is True
+    assert config.get_active_model_ids() == (config.SECONDARY_MODEL_ID,)
+
+    requested_models: list[str] = []
+    batch_sizes_seen: list[int] = []
+
+    class _BatchTrackingProcessor(_DummyProcessor):
+        def __call__(self, images, return_tensors: str = "pt"):
+            img_list = images if isinstance(images, list) else [images]
+            batch_sizes_seen.append(len(img_list))
+            return super().__call__(images, return_tensors=return_tensors)
+
+    single_model = _DummyVisionModel(
+        ai_logit=2.2, human_logit=-1.2, id2label={0: "ai", 1: "hum"}
+    )
+    single_model.eval()
+    single_bundle = classifier.DetectorBundle(
+        model_id=config.SECONDARY_MODEL_ID,
+        processor=_BatchTrackingProcessor(),
+        model=single_model,
+        device="cpu",
+    )
+
+    def _mock_get_bundle(model_id: str = config.DEFAULT_MODEL_ID):
+        requested_models.append(model_id)
+        if model_id != config.SECONDARY_MODEL_ID:
+            raise AssertionError(f"Unexpected model loaded in Cloud Low-Memory Mode: {model_id}")
+        return single_bundle
+
+    def _fail_autograd(*args, **kwargs):
+        raise AssertionError("_compute_view_saliency (autograd) must not run in Cloud Low-Memory Mode")
+
+    monkeypatch.setattr(classifier, "get_detector_bundle", _mock_get_bundle)
+    monkeypatch.setattr(classifier, "_compute_view_saliency", _fail_autograd)
+    monkeypatch.setattr("engine.analyzer.are_ensemble_models_cached", lambda ids: True)
+
+    sample = get_demo_sample("ai_artifact_sample")
+    report = analyze_frame(
+        sample.image,
+        raw_bytes=sample.raw_bytes,
+        source_label=sample.source_label,
+        include_visuals=True,
+        compute_heatmap=True,
+    )
+
+    assert requested_models == [config.SECONDARY_MODEL_ID]
+    assert batch_sizes_seen and max(batch_sizes_seen) <= config.CLOUD_MINI_BATCH_SIZE
+    assert len(report.model_diagnostics) == 1
+    assert report.model_diagnostics[0].model_id == config.SECONDARY_MODEL_ID
+    assert report.ensemble_disagreement == 0.0
+    assert report.visuals is not None
+    assert report.visuals.heatmap_image is not None
+    assert report.visuals.heatmap_image.size == sample.image.size
+
+    visual_sig = next(s for s in report.signals if s.name == "Visual AI Model")
+    assert visual_sig.details.get("low_memory_mode") is True
+
+    # Reset and confirm CLOUD_LOW_MEMORY=0 restores 2-model ensemble
+    monkeypatch.setenv("CLOUD_LOW_MEMORY", "0")
+    assert config.is_cloud_low_memory() is False
+    assert config.get_active_model_ids() == config.ENSEMBLE_MODEL_IDS
