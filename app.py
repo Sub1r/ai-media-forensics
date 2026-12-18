@@ -63,11 +63,12 @@ def _quick_pill_meta(status: str) -> tuple[str, str]:
 
 
 def _are_models_cached_fast(model_ids: tuple[str, ...]) -> bool:
-    """Check local Hugging Face cache without importing torch/transformers at startup."""
+    """Check local Hugging Face cache without importing torch/transformers/onnxruntime at startup."""
     for mid in model_ids:
         try:
+            check_filename = config.get_model_cache_check_filename(mid)
             if not isinstance(
-                try_to_load_from_cache(repo_id=mid, filename="config.json"), str
+                try_to_load_from_cache(repo_id=mid, filename=check_filename), str
             ):
                 return False
         except Exception:
@@ -80,7 +81,7 @@ def _render_sidebar() -> None:
         st.markdown("### Verification Pipeline")
         st.markdown(
             "Every image passes through **3 independent verification layers**:\n"
-            "1. **Visual AI Ensemble** (2-model aspect-safe Swin + SigLIP inference & gated attribution)\n"
+            "1. **Visual AI Ensemble** (Aspect-safe ONNX ViT-S/16 + SigLIP inference & attribution)\n"
             "2. **Frequency & Noise Residual** (2D FFT spectrum + high-pass noise consistency)\n"
             "3. **Provenance & ELA** (C2PA/JUMBF, XMP & PNG chunk assertions, EXIF camera tags, 90% JPEG ELA)"
         )
@@ -91,7 +92,7 @@ def _render_sidebar() -> None:
         for mid in active_ids:
             st.caption(f"• `{mid}`")
         if config.is_cloud_low_memory():
-            st.caption("Runtime Profile: Cloud Low-Memory Mode (Single Backbone)")
+            st.caption("Runtime Profile: Cloud Low-Memory Mode (ONNX Single Backbone: detectra-openfake)")
         if _are_models_cached_fast(active_ids):
             st.success("Model weights cached locally.")
         else:
@@ -293,7 +294,7 @@ def _render_technical_breakdown_section(report: ForensicReport) -> None:
         dis_pct = report.ensemble_disagreement * 100.0
 
         if low_mem_active:
-            st.info("Runtime Profile: Cloud Low-Memory Mode (Single Backbone)")
+            st.info("Runtime Profile: Cloud Low-Memory Mode (ONNX Single Backbone: detectra-openfake)")
 
         d1, d2, d3, d4 = st.columns(4)
         d1.metric("Internal Verdict", report.verdict)
@@ -368,7 +369,7 @@ def _render_visual_proof_explorer(report: ForensicReport) -> None:
             if visuals and visuals.heatmap_image is not None:
                 st.image(
                     visuals.heatmap_image,
-                    caption="AI-Trigger Gradient Saliency Overlay (Gated >= 35%)",
+                    caption="AI-Trigger Attribution Overlay (Gated >= 35%)",
                     width="stretch",
                 )
         st.markdown(

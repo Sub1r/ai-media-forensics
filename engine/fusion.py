@@ -50,13 +50,69 @@ def _has_opposing_conflict(clf_output: ClassifierOutput) -> bool:
     )
 
 
+def _resolve_ensemble_neural_state(
+    clf_output: ClassifierOutput,
+) -> tuple[float, bool, bool, float | None]:
+    """Apply MODEL_WEIGHTS (75/25) and primary-AI disagreement safeguard.
+
+    Returns `(effective_neural_score, models_conflict, primary_high_ai_override, primary_prob)`.
+    """
+    diags = clf_output.model_diagnostics
+    if len(diags) < 2:
+        score = float(np.clip(clf_output.ai_probability, 0.0, 1.0))
+        return score, _has_opposing_conflict(clf_output), False, None
+
+    # Recompute weighted mean using config.MODEL_WEIGHTS (75% primary / 25% secondary)
+    weights = [
+        config.MODEL_WEIGHTS.get(m.model_id, config.ENSEMBLE_BASE_WEIGHTS.get(m.model_id, 0.50))
+        for m in diags
+    ]
+    total_w = max(sum(weights), 1e-8)
+    weighted_score = float(
+        np.clip(sum(m.final_prob * w for m, w in zip(diags, weights)) / total_w, 0.0, 1.0)
+    )
+
+    primary_diag = next((m for m in diags if m.model_id == config.ONNX_MODEL_ID), None)
+    secondary_diags = [m for m in diags if m.model_id != config.ONNX_MODEL_ID]
+
+    # When primary OpenFake detector (detectra-openfake) is strongly confident on AI (>=85%)
+    # while an older secondary detector misses it, prioritize primary signal (90/10) instead
+    # of locking into Inconclusive / Conflicting Signals or suppressing confidence.
+    if (
+        primary_diag is not None
+        and secondary_diags
+        and primary_diag.final_prob >= config.PRIMARY_HIGH_AI_THRESHOLD
+        and min(m.final_prob for m in secondary_diags) <= config.ENSEMBLE_OPPOSING_LOW_THRESHOLD
+    ):
+        sec_mean = float(np.mean([m.final_prob for m in secondary_diags]))
+        pw = config.PRIMARY_OVERRIDE_WEIGHT
+        effective_score = float(
+            np.clip(pw * primary_diag.final_prob + (1.0 - pw) * sec_mean, 0.0, 1.0)
+        )
+        return effective_score, False, True, float(primary_diag.final_prob)
+
+    return weighted_score, _has_opposing_conflict(clf_output), False, (
+        float(primary_diag.final_prob) if primary_diag is not None else None
+    )
+
+
 def _neural_signal_from_output(
     clf_output: ClassifierOutput,
     audit: QualityAudit,
     weight: float,
     models_conflict: bool,
+    *,
+    effective_score: float | None = None,
+    primary_high_ai_override: bool = False,
+    primary_prob: float | None = None,
 ) -> SignalResult:
-    score = float(np.clip(clf_output.ai_probability, 0.0, 1.0))
+    score = float(
+        np.clip(
+            effective_score if effective_score is not None else clf_output.ai_probability,
+            0.0,
+            1.0,
+        )
+    )
     disagreement = float(clf_output.ensemble_disagreement)
 
     if audit.reliability == "Low":
@@ -98,7 +154,7 @@ def _neural_signal_from_output(
     detector_label = (
         "Single-backbone multi-crop detector"
         if (clf_output.low_memory_mode or len(clf_output.model_diagnostics) == 1)
-        else "Aspect-safe multi-crop ensemble"
+        else "Aspect-safe 75/25 multi-crop ensemble"
     )
     summary = (
         f"{detector_label} estimates {pct:.1f}% synthetic likelihood. "
@@ -108,6 +164,11 @@ def _neural_signal_from_output(
         summary += (
             f" Ensemble models disagree ({disagreement * 100:.0f}% spread across opposing sides), "
             "capping visual confidence."
+        )
+    elif primary_high_ai_override and primary_prob is not None:
+        summary += (
+            f" Primary OpenFake detector is strongly confident ({primary_prob * 100:.1f}% AI) "
+            "while legacy secondary detector missed synthetic cues."
         )
     elif disagreement > config.ENSEMBLE_DISAGREEMENT_THRESHOLD:
         summary += (
@@ -267,12 +328,17 @@ def fuse_forensic_signals(
     for k in base_weights:
         base_weights[k] /= max(w_sum, 1e-8)
 
-    models_conflict = _has_opposing_conflict(classifier_output)
+    effective_neural, models_conflict, primary_high_ai_override, primary_prob = (
+        _resolve_ensemble_neural_state(classifier_output)
+    )
     neural_signal = _neural_signal_from_output(
         classifier_output,
         audit,
         weight=base_weights["neural"],
         models_conflict=models_conflict,
+        effective_score=effective_neural,
+        primary_high_ai_override=primary_high_ai_override,
+        primary_prob=primary_prob,
     )
     fft_signal = SignalResult(
         name="Frequency & Noise Residual",
@@ -352,7 +418,10 @@ def fuse_forensic_signals(
             inconclusive_reason = "mixed_band"
     # 3. Medium/Low Reliability (re-compressed / degraded media)
     else:
-        strong_agreement = disagreement <= config.ENSEMBLE_AGREEMENT_MAX_DISAGREEMENT
+        strong_agreement = (
+            disagreement <= config.ENSEMBLE_AGREEMENT_MAX_DISAGREEMENT
+            or (audit.reliability == "Medium" and primary_high_ai_override)
+        )
         if ai_probability >= config.DEGRADED_REL_AI_THRESHOLD and strong_agreement and not models_conflict:
             verdict = "Likely AI-Generated"
             confidence_label = "Medium" if audit.reliability == "Medium" else "Low"
@@ -407,6 +476,12 @@ def fuse_forensic_signals(
             f"**Opposing Model Conflict ({disagreement * 100:.1f}% spread):** "
             "Backbone detectors landed on opposing sides, capping visual confidence and "
             "preventing an overconfident false positive."
+        )
+    elif primary_high_ai_override and primary_prob is not None:
+        bullets.append(
+            f"**Primary OpenFake Safeguard ({primary_prob * 100:.1f}% AI):** "
+            "Primary OpenFake detector strongly detected synthetic artifacts while the legacy "
+            "secondary backbone missed them; ensemble fusion prioritized the primary signal (90/10)."
         )
 
     if verdict == "No Strong AI Artifacts Detected (Unverified Origin)":

@@ -108,10 +108,16 @@ def _inject_png_chunks(png_bytes: bytes, extra_chunks: list[tuple[bytes, bytes]]
 
 
 def test_normalize_image_handles_rgb_rgba_grayscale_palette_and_exif_orientation() -> None:
+    # Transparent RGBA/LA/P pixels must composite over neutral gray (128, 128, 128)
     rgba = Image.new("RGBA", (64, 64), (200, 50, 50, 0))
     norm_rgba = normalize_image(rgba)
     assert norm_rgba.mode == "RGB"
-    assert norm_rgba.getpixel((10, 10)) == (255, 255, 255)
+    assert norm_rgba.getpixel((10, 10)) == (128, 128, 128)
+
+    la = Image.new("LA", (32, 32), (240, 0))
+    norm_la = normalize_image(la)
+    assert norm_la.mode == "RGB"
+    assert norm_la.getpixel((5, 5)) == (128, 128, 128)
 
     gray = Image.new("L", (64, 64), 120)
     norm_gray = normalize_image(gray)
@@ -123,16 +129,38 @@ def test_normalize_image_handles_rgb_rgba_grayscale_palette_and_exif_orientation
     pal.info["transparency"] = 0
     norm_pal = normalize_image(pal)
     assert norm_pal.mode == "RGB"
-    assert norm_pal.getpixel((5, 5)) == (255, 255, 255)
+    assert norm_pal.getpixel((5, 5)) == (128, 128, 128)
 
+    cmyk = Image.new("CMYK", (32, 32), (0, 255, 255, 0))
+    norm_cmyk = normalize_image(cmyk)
+    assert norm_cmyk.mode == "RGB"
+    r, g, b = norm_cmyk.getpixel((5, 5))
+    assert r > 200 and g < 30 and b < 30
+
+    # Animated GIF upload selects frame 0 cleanly
+    f0 = Image.new("RGB", (32, 32), (210, 20, 20))
+    f1 = Image.new("RGB", (32, 32), (20, 210, 20))
+    gif_buf = io.BytesIO()
+    f0.save(gif_buf, format="GIF", save_all=True, append_images=[f1], duration=100, loop=0)
+    loaded_gif = load_image_from_bytes(gif_buf.getvalue(), source_label="anim.gif")
+    assert loaded_gif.image.mode == "RGB"
+    assert loaded_gif.detected_format == "GIF"
+    gr, gg, gb = loaded_gif.image.getpixel((8, 8))
+    assert gr > 180 and gg < 50
+
+    # EXIF Orientation=6 transposes 80x40 JPEG upright (40x80), preserves raw_bytes EXIF, and stays upright
     rect = Image.new("RGB", (80, 40), (10, 120, 200))
     exif = Image.Exif()
+    exif[0x010F] = "Apple"
     exif[0x0112] = 6
     buf = io.BytesIO()
     rect.save(buf, format="JPEG", exif=exif.tobytes())
     loaded = load_image_from_bytes(buf.getvalue(), source_label="rotated.jpg")
     assert loaded.image.size == (40, 80)
+    assert loaded.original_size == (40, 80)
     assert loaded.detected_format == "JPEG"
+    assert normalize_image(loaded.image).size == (40, 80)
+    assert b"Apple" in loaded.raw_bytes
 
 
 def test_image_loader_rejects_corrupt_bytes_and_unsafe_urls() -> None:
@@ -293,12 +321,12 @@ def test_trimmed_crop_aggregation_watermark_margin_and_disagreement_safeguard(
     assert agg_outlier < 0.10
 
 
-    # Model A = ~0.90 and Model B = ~0.15 with High Reliability -> Inconclusive / Conflicting Signals
+    # Primary low (0.15) vs Secondary high (0.90) with High Reliability -> Inconclusive / Conflicting Signals
     bundle_a = _make_dummy_bundle(
-        ai_logit=1.1, human_logit=-1.1, model_id=config.DEFAULT_MODEL_ID
+        ai_logit=-0.85, human_logit=0.85, model_id=config.DEFAULT_MODEL_ID
     )
     bundle_b = _make_dummy_bundle(
-        ai_logit=-0.85, human_logit=0.85, model_id=config.SECONDARY_MODEL_ID
+        ai_logit=1.1, human_logit=-1.1, model_id=config.SECONDARY_MODEL_ID
     )
 
     def mock_disagreeing_bundles(
@@ -312,7 +340,11 @@ def test_trimmed_crop_aggregation_watermark_margin_and_disagreement_safeguard(
     assert len(out.model_diagnostics) == 2
     assert out.model_diagnostics[0].ai_label == "0:artificial"
     assert out.ensemble_disagreement > 0.30
-    assert 0.35 <= out.ai_probability <= 0.70
+    assert 0.30 <= out.ai_probability <= 0.70
+    assert out.ai_probability == pytest.approx(
+        0.75 * out.model_diagnostics[0].final_prob + 0.25 * out.model_diagnostics[1].final_prob,
+        abs=1e-3,
+    )
 
     audit_clean = QualityAudit(
         width=1024,
@@ -712,25 +744,25 @@ def test_low_ai_consensus_vs_opposing_conflict_and_29pct_bullet_accuracy() -> No
         provenance_state="Unverified / Stripped Metadata",
     )
 
-    # 1. [0.489, 0.006] -> spread 48.3%, neither model >= 0.58 (both < 0.55) -> low-AI consensus
+    # 1. [0.489, 0.006] is below opposing-conflict threshold; [0.32, 0.006] under 75/25 stays human-leaning
     assert classifier.is_opposing_model_conflict([0.489, 0.006]) is False
     clf_low_consensus = classifier.ClassifierOutput(
-        ai_probability=0.2475,
-        human_probability=0.7525,
+        ai_probability=0.2415,
+        human_probability=0.7585,
         predicted_label="human",
-        raw_scores={"artificial": 0.2475, "human": 0.7525},
+        raw_scores={"artificial": 0.2415, "human": 0.7585},
         heatmap_image=dummy_img,
         hotspot_coverage=0.0,
         peak_region="No significant AI trigger regions",
         model_id="mock-ensemble",
-        ensemble_disagreement=0.483,
+        ensemble_disagreement=0.314,
         model_diagnostics=[
             ModelDiagnostic(
                 model_id=config.DEFAULT_MODEL_ID,
-                ai_label="0:artificial",
-                full_frame_prob=0.489,
-                crop_median_prob=0.489,
-                final_prob=0.489,
+                ai_label="onnx:1:ai (Platt)",
+                full_frame_prob=0.32,
+                crop_median_prob=0.32,
+                final_prob=0.32,
             ),
             ModelDiagnostic(
                 model_id=config.SECONDARY_MODEL_ID,
@@ -747,13 +779,13 @@ def test_low_ai_consensus_vs_opposing_conflict_and_29pct_bullet_accuracy() -> No
     assert "WhatsApp" in res_low.plain_summary
     assert len(res_low.quick_checks) == 3
 
-    # 2. [0.85, 0.10] -> opposing sides -> triggers Inconclusive / Conflicting Signals
-    assert classifier.is_opposing_model_conflict([0.85, 0.10]) is True
+    # 2. Secondary false alarm [0.10, 0.85] OR moderate primary conflict [0.72, 0.10] -> Conflicting Signals
+    assert classifier.is_opposing_model_conflict([0.10, 0.85]) is True
     clf_conflict = classifier.ClassifierOutput(
-        ai_probability=0.475,
-        human_probability=0.525,
+        ai_probability=0.2875,
+        human_probability=0.7125,
         predicted_label="human",
-        raw_scores={"artificial": 0.475, "human": 0.525},
+        raw_scores={"artificial": 0.2875, "human": 0.7125},
         heatmap_image=dummy_img,
         hotspot_coverage=0.10,
         peak_region="Central focal subject",
@@ -762,17 +794,17 @@ def test_low_ai_consensus_vs_opposing_conflict_and_29pct_bullet_accuracy() -> No
         model_diagnostics=[
             ModelDiagnostic(
                 model_id=config.DEFAULT_MODEL_ID,
-                ai_label="0:artificial",
-                full_frame_prob=0.85,
-                crop_median_prob=0.85,
-                final_prob=0.85,
+                ai_label="onnx:1:ai (Platt)",
+                full_frame_prob=0.10,
+                crop_median_prob=0.10,
+                final_prob=0.10,
             ),
             ModelDiagnostic(
                 model_id=config.SECONDARY_MODEL_ID,
                 ai_label="0:ai",
-                full_frame_prob=0.10,
-                crop_median_prob=0.10,
-                final_prob=0.10,
+                full_frame_prob=0.85,
+                crop_median_prob=0.85,
+                final_prob=0.85,
             ),
         ],
     )
@@ -995,42 +1027,48 @@ def test_benchmark_perturbations_strip_metadata_and_resize() -> None:
 def test_cloud_low_memory_mode_single_backbone_minibatch_and_zero_autograd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CLOUD_LOW_MEMORY=1 loads only Ateeqq, mini-batches crops, skips autograd, and returns valid heatmap."""
+    """CLOUD_LOW_MEMORY=1 loads only detectra-openfake ONNX, mini-batches crops, skips PyTorch/autograd, and builds heatmap."""
     monkeypatch.setenv("CLOUD_LOW_MEMORY", "1")
     assert config.is_cloud_low_memory() is True
-    assert config.get_active_model_ids() == (config.SECONDARY_MODEL_ID,)
+    assert config.get_active_model_ids() == (config.ONNX_MODEL_ID,)
 
     requested_models: list[str] = []
     batch_sizes_seen: list[int] = []
 
-    class _BatchTrackingProcessor(_DummyProcessor):
-        def __call__(self, images, return_tensors: str = "pt"):
-            img_list = images if isinstance(images, list) else [images]
-            batch_sizes_seen.append(len(img_list))
-            return super().__call__(images, return_tensors=return_tensors)
+    class _DummyOnnxSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="pixel_values", shape=["batch", 3, 384, 384])]
 
-    single_model = _DummyVisionModel(
-        ai_logit=2.2, human_logit=-1.2, id2label={0: "ai", 1: "hum"}
-    )
-    single_model.eval()
+        def get_outputs(self):
+            return [SimpleNamespace(name="logits")]
+
+        def run(self, output_names, feed_dict):
+            arr = feed_dict["pixel_values"]
+            assert arr.dtype == np.float32
+            assert arr.shape[1:] == (3, 384, 384)
+            batch_sizes_seen.append(int(arr.shape[0]))
+            return [np.full((arr.shape[0], 1), 3.0, dtype=np.float32)]
+
     single_bundle = classifier.DetectorBundle(
-        model_id=config.SECONDARY_MODEL_ID,
-        processor=_BatchTrackingProcessor(),
-        model=single_model,
+        model_id=config.ONNX_MODEL_ID,
+        processor=None,
+        model=_DummyOnnxSession(),
         device="cpu",
+        backend="onnx",
     )
 
     def _mock_get_bundle(model_id: str = config.DEFAULT_MODEL_ID):
         requested_models.append(model_id)
-        if model_id != config.SECONDARY_MODEL_ID:
+        if model_id != config.ONNX_MODEL_ID:
             raise AssertionError(f"Unexpected model loaded in Cloud Low-Memory Mode: {model_id}")
         return single_bundle
 
-    def _fail_autograd(*args, **kwargs):
-        raise AssertionError("_compute_view_saliency (autograd) must not run in Cloud Low-Memory Mode")
+    def _fail_torch(*args, **kwargs):
+        raise AssertionError("PyTorch scoring/autograd must not run in Cloud Low-Memory ONNX Mode")
 
     monkeypatch.setattr(classifier, "get_detector_bundle", _mock_get_bundle)
-    monkeypatch.setattr(classifier, "_compute_view_saliency", _fail_autograd)
+    monkeypatch.setattr(classifier, "_compute_view_saliency", _fail_torch)
+    monkeypatch.setattr(classifier, "_score_torch_bundle", _fail_torch)
     monkeypatch.setattr("engine.analyzer.are_ensemble_models_cached", lambda ids: True)
 
     sample = get_demo_sample("ai_artifact_sample")
@@ -1042,10 +1080,10 @@ def test_cloud_low_memory_mode_single_backbone_minibatch_and_zero_autograd(
         compute_heatmap=True,
     )
 
-    assert requested_models == [config.SECONDARY_MODEL_ID]
+    assert requested_models == [config.ONNX_MODEL_ID]
     assert batch_sizes_seen and max(batch_sizes_seen) <= config.CLOUD_MINI_BATCH_SIZE
     assert len(report.model_diagnostics) == 1
-    assert report.model_diagnostics[0].model_id == config.SECONDARY_MODEL_ID
+    assert report.model_diagnostics[0].model_id == config.ONNX_MODEL_ID
     assert report.ensemble_disagreement == 0.0
     assert report.visuals is not None
     assert report.visuals.heatmap_image is not None
@@ -1074,15 +1112,24 @@ def test_cloud_low_memory_caps_4000x3000_working_and_visual_resolutions(
         seen_input_sizes.append(img.size)
         return orig_prepare(img, crop_size=crop_size)
 
-    single_model = _DummyVisionModel(
-        ai_logit=2.0, human_logit=-1.0, id2label={0: "ai", 1: "hum"}
-    )
-    single_model.eval()
+    class _DummyFixedBatchOnnx:
+        def get_inputs(self):
+            return [SimpleNamespace(name="pixel_values", shape=[1, 3, 384, 384])]
+
+        def get_outputs(self):
+            return [SimpleNamespace(name="logits")]
+
+        def run(self, output_names, feed_dict):
+            arr = feed_dict["pixel_values"]
+            assert arr.shape == (1, 3, 384, 384)
+            return [np.array([[2.5]], dtype=np.float32)]
+
     single_bundle = classifier.DetectorBundle(
-        model_id=config.SECONDARY_MODEL_ID,
-        processor=_DummyProcessor(),
-        model=single_model,
+        model_id=config.ONNX_MODEL_ID,
+        processor=None,
+        model=_DummyFixedBatchOnnx(),
         device="cpu",
+        backend="onnx",
     )
     monkeypatch.setattr(
         classifier,
@@ -1212,3 +1259,215 @@ def test_stripped_png_compressed_idat_pixel_bytes_ignore_c2pa_tokens(
     assert scan_audit.has_c2pa_markers is False
     assert scan_audit.c2pa_assertions == []
     assert scan_audit.provenance_state == "Unverified / Stripped Metadata"
+
+
+def test_onnx_preprocessing_platt_calibration_and_dynamic_vs_fixed_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ONNX 440->384 ImageNet preprocessing, Platt calibration math, dynamic/fixed batching, and zero-torch cloud import."""
+    import subprocess
+    import sys
+
+    # 1. Exact preprocessing shape & ImageNet normalization math
+    solid_img = Image.new("RGB", (600, 500), (128, 64, 192))
+    batch = classifier.preprocess_onnx_batch([solid_img, solid_img])
+    assert batch.dtype == np.float32
+    assert batch.shape == (2, 3, config.ONNX_CROP_SIZE, config.ONNX_CROP_SIZE)
+
+    expected_r = (128.0 / 255.0 - config.ONNX_IMAGENET_MEAN[0]) / config.ONNX_IMAGENET_STD[0]
+    expected_g = (64.0 / 255.0 - config.ONNX_IMAGENET_MEAN[1]) / config.ONNX_IMAGENET_STD[1]
+    expected_b = (192.0 / 255.0 - config.ONNX_IMAGENET_MEAN[2]) / config.ONNX_IMAGENET_STD[2]
+    assert batch[0, 0, 10, 10] == pytest.approx(expected_r, abs=1e-4)
+    assert batch[0, 1, 10, 10] == pytest.approx(expected_g, abs=1e-4)
+    assert batch[0, 2, 10, 10] == pytest.approx(expected_b, abs=1e-4)
+
+    # 2. Verify Platt scaling matches model card formula sigmoid(0.552 * logit + 0.1933)
+    logits = np.array([-4.0, 0.0, 3.0, -200.0, 200.0], dtype=np.float32)
+    probs = classifier.platt_scale_onnx_logits(logits)
+    assert probs.dtype == np.float32
+    assert probs[0] == pytest.approx(1.0 / (1.0 + np.exp(-(-4.0 * 0.552 + 0.1933))), abs=1e-5)
+    assert probs[1] == pytest.approx(1.0 / (1.0 + np.exp(-0.1933)), abs=1e-5)
+    assert probs[2] == pytest.approx(1.0 / (1.0 + np.exp(-(3.0 * 0.552 + 0.1933))), abs=1e-5)
+    assert np.all(np.isfinite(probs))
+
+    # 3. Inspect input batch shape dynamically: fixed=1 loops one by one, dynamic batches together
+    fixed_calls: list[int] = []
+
+    class _FixedOneSess:
+        def get_inputs(self):
+            return [SimpleNamespace(name="pixel_values", shape=[1, 3, 384, 384])]
+
+        def get_outputs(self):
+            return [SimpleNamespace(name="logits")]
+
+        def run(self, output_names, feed_dict):
+            n = int(feed_dict["pixel_values"].shape[0])
+            fixed_calls.append(n)
+            return [np.full((n, 1), 1.5, dtype=np.float32)]
+
+    dynamic_calls: list[int] = []
+
+    class _DynamicSess:
+        def get_inputs(self):
+            return [SimpleNamespace(name="pixel_values", shape=["batch", 3, 384, 384])]
+
+        def get_outputs(self):
+            return [SimpleNamespace(name="logits")]
+
+        def run(self, output_names, feed_dict):
+            n = int(feed_dict["pixel_values"].shape[0])
+            dynamic_calls.append(n)
+            return [np.full((n, 1), 1.5, dtype=np.float32)]
+
+    sample_views = [Image.new("RGB", (512, 512), (80, 90, 100)) for _ in range(5)]
+    p_fixed, lbl_fixed = classifier._score_onnx_bundle(
+        classifier.DetectorBundle(config.ONNX_MODEL_ID, None, _FixedOneSess(), "cpu", backend="onnx"),
+        sample_views,
+        low_mem=False,
+    )
+    p_dyn, lbl_dyn = classifier._score_onnx_bundle(
+        classifier.DetectorBundle(config.ONNX_MODEL_ID, None, _DynamicSess(), "cpu", backend="onnx"),
+        sample_views,
+        low_mem=False,
+    )
+    assert fixed_calls == [1, 1, 1, 1, 1]
+    assert dynamic_calls == [5]
+    assert lbl_fixed == lbl_dyn == "onnx:1:ai (Platt)"
+    assert p_fixed == pytest.approx(p_dyn, abs=1e-6)
+
+    # 4. Fresh-process check: Cloud Low-Memory ONNX path never imports torch or transformers into RAM
+    import textwrap
+
+    probe_code = textwrap.dedent(
+        """
+        import os
+        import sys
+        os.environ['CLOUD_LOW_MEMORY'] = '1'
+        from types import SimpleNamespace
+        import numpy as np
+        from PIL import Image
+        import app
+        from engine import analyzer, classifier
+        class _S:
+            def get_inputs(self):
+                return [SimpleNamespace(name='pixel_values', shape=['batch', 3, 384, 384])]
+            def get_outputs(self):
+                return [SimpleNamespace(name='logits')]
+            def run(self, o, f):
+                return [np.full((f['pixel_values'].shape[0], 1), 2.0, dtype=np.float32)]
+        classifier.get_detector_bundle = lambda model_id='': classifier.DetectorBundle(
+            model_id, None, _S(), 'cpu', backend='onnx'
+        )
+        analyzer.are_ensemble_models_cached = lambda ids: True
+        r = analyzer.analyze_frame(Image.new('RGB', (512, 512), (100, 110, 120)), compute_heatmap=True)
+        assert 'torch' not in sys.modules, 'torch unexpectedly imported!'
+        assert 'transformers' not in sys.modules, 'transformers unexpectedly imported!'
+        assert r.visuals is not None and r.visuals.heatmap_image is not None
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(Path(__file__).resolve().parent.parent),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"Cloud zero-torch subprocess failed:\n{proc.stderr}\n{proc.stdout}"
+
+
+def test_75_25_ensemble_weighting_and_primary_openfake_safeguard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify MODEL_WEIGHTS 75/25 blending in classifier + fusion and primary >=85% OpenFake safeguard."""
+    monkeypatch.setenv("CLOUD_LOW_MEMORY", "0")
+    assert config.MODEL_WEIGHTS[config.DEFAULT_MODEL_ID] == pytest.approx(0.75)
+    assert config.MODEL_WEIGHTS[config.SECONDARY_MODEL_ID] == pytest.approx(0.25)
+
+    # 1. Verify classifier weights 75/25 properly across moderate scores:
+    #    detectra-openfake = sigmoid(0.552 * 0 + 0.1933) ~ 0.5482; Ateeqq = sigmoid(-4.0) ~ 0.0180
+    class _SessMod:
+        def get_inputs(self):
+            return [SimpleNamespace(name="pixel_values", shape=["batch", 3, 384, 384])]
+
+        def get_outputs(self):
+            return [SimpleNamespace(name="logits")]
+
+        def run(self, output_names, feed_dict):
+            n = int(feed_dict["pixel_values"].shape[0])
+            return [np.zeros((n, 1), dtype=np.float32)]
+
+    onnx_bundle = classifier.DetectorBundle(
+        model_id=config.DEFAULT_MODEL_ID,
+        processor=None,
+        model=_SessMod(),
+        device="cpu",
+        backend="onnx",
+    )
+    sec_bundle = _make_dummy_bundle(
+        ai_logit=-2.0,
+        human_logit=2.0,
+        model_id=config.SECONDARY_MODEL_ID,
+        id2label={0: "ai", 1: "hum"},
+    )
+    monkeypatch.setattr(
+        classifier,
+        "get_detector_bundle",
+        lambda model_id=config.DEFAULT_MODEL_ID: (
+            sec_bundle if model_id == config.SECONDARY_MODEL_ID else onnx_bundle
+        ),
+    )
+
+    out = classifier.predict_with_attribution(_make_natural_test_image(512, 512), compute_heatmap=False)
+    p_onnx = out.model_diagnostics[0].final_prob
+    p_sec = out.model_diagnostics[1].final_prob
+    assert out.ai_probability == pytest.approx(0.75 * p_onnx + 0.25 * p_sec, abs=1e-3)
+
+    # 2. Verify fusion consumes MODEL_WEIGHTS (75/25): [0.60, 0.20] -> 0.75*0.60 + 0.25*0.20 = 0.50
+    dummy_img = _make_natural_test_image(512, 512)
+    fft_neutral = forensics.FFTAnalysisResult(
+        score=0.46, confidence=0.72, status="Natural", summary="Smooth 1/f curve.", spectrum_image=dummy_img, details={}
+    )
+    ela_normal = forensics.ELAAnalysisResult(
+        localized_tampering_score=0.14, global_mean_error=2.0, hotspot_ratio=1.5, block_cv=0.20, ela_image=dummy_img, summary="Uniform.", details={}
+    )
+    audit_unverified = QualityAudit(
+        width=1024, height=768, megapixels=0.79, format="PNG", reliability="High", has_camera_exif=False, provenance_state="Unverified / Stripped Metadata"
+    )
+    clf_75_check = classifier.ClassifierOutput(
+        ai_probability=0.40,  # deliberately stale 50/50 placeholder; fusion must use MODEL_WEIGHTS (0.50)
+        human_probability=0.60,
+        predicted_label="human",
+        raw_scores={},
+        heatmap_image=None,
+        hotspot_coverage=0.0,
+        peak_region="Skipped",
+        model_id="ensemble",
+        ensemble_disagreement=0.40,
+        model_diagnostics=[
+            ModelDiagnostic(model_id=config.DEFAULT_MODEL_ID, ai_label="onnx:1:ai (Platt)", full_frame_prob=0.60, crop_median_prob=0.60, final_prob=0.60),
+            ModelDiagnostic(model_id=config.SECONDARY_MODEL_ID, ai_label="0:ai", full_frame_prob=0.20, crop_median_prob=0.20, final_prob=0.20),
+        ],
+    )
+    fused_75 = fuse_forensic_signals(clf_75_check, fft_neutral, ela_normal, audit_unverified)
+    vis_sig = next(s for s in fused_75.signals if s.name == "Visual AI Model")
+    assert vis_sig.score == pytest.approx(0.50, abs=1e-3)
+
+    # 3. Verify primary >= 85% OpenFake strong-AI safeguard is NOT suppressed into FN or Conflicting Signals
+    clf_primary_strong = classifier.ClassifierOutput(
+        ai_probability=0.6925,
+        human_probability=0.3075,
+        predicted_label="artificial",
+        raw_scores={},
+        heatmap_image=None,
+        hotspot_coverage=0.0,
+        peak_region="Skipped",
+        model_id="ensemble",
+        ensemble_disagreement=0.90,
+        model_diagnostics=[
+            ModelDiagnostic(model_id=config.DEFAULT_MODEL_ID, ai_label="onnx:1:ai (Platt)", full_frame_prob=0.92, crop_median_prob=0.92, final_prob=0.92),
+            ModelDiagnostic(model_id=config.SECONDARY_MODEL_ID, ai_label="0:ai", full_frame_prob=0.02, crop_median_prob=0.02, final_prob=0.02),
+        ],
+    )
+    fused_strong = fuse_forensic_signals(clf_primary_strong, fft_neutral, ela_normal, audit_unverified)
+    assert fused_strong.verdict == "Likely AI-Generated"
+    assert fused_strong.ai_probability >= config.HIGH_REL_AI_THRESHOLD
+    assert any("Primary OpenFake Safeguard" in b for b in fused_strong.reasoning_bullets)

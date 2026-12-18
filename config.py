@@ -14,15 +14,28 @@ APP_SUBTITLE = (
 APP_VERSION = "1.1.0"
 
 # Pretrained Hugging Face Vision Detector Ensemble
-DEFAULT_MODEL_ID = "Organika/sdxl-detector"
+DEFAULT_MODEL_ID = "s-gehring/detectra-openfake"
+ONNX_MODEL_ID = DEFAULT_MODEL_ID
+ONNX_MODEL_FILENAME = "model.onnx"
 SECONDARY_MODEL_ID = "Ateeqq/ai-vs-human-image-detector"
 ENSEMBLE_MODEL_IDS: tuple[str, ...] = (DEFAULT_MODEL_ID, SECONDARY_MODEL_ID)
-CLOUD_LOW_MEMORY_MODEL_ID = SECONDARY_MODEL_ID
+CLOUD_LOW_MEMORY_MODEL_ID = DEFAULT_MODEL_ID
 CLOUD_MINI_BATCH_SIZE = 2
-ENSEMBLE_BASE_WEIGHTS: dict[str, float] = {
-    DEFAULT_MODEL_ID: 0.50,
-    SECONDARY_MODEL_ID: 0.50,
+MODEL_WEIGHTS: dict[str, float] = {
+    DEFAULT_MODEL_ID: 0.75,
+    SECONDARY_MODEL_ID: 0.25,
 }
+ENSEMBLE_BASE_WEIGHTS = MODEL_WEIGHTS
+PRIMARY_HIGH_AI_THRESHOLD = 0.85
+PRIMARY_OVERRIDE_WEIGHT = 0.90
+
+# s-gehring/detectra-openfake ONNX preprocessing & Platt-scaling parameters (per model card)
+ONNX_RESIZE_SHORT_SIDE = 440
+ONNX_CROP_SIZE = 384
+ONNX_IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
+ONNX_IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
+ONNX_PLATT_SLOPE = 0.552
+ONNX_PLATT_INTERCEPT = 0.1933
 
 
 def is_cloud_low_memory() -> bool:
@@ -44,6 +57,11 @@ def get_active_model_ids() -> tuple[str, ...]:
     if is_cloud_low_memory():
         return (CLOUD_LOW_MEMORY_MODEL_ID,)
     return ENSEMBLE_MODEL_IDS
+
+
+def get_model_cache_check_filename(model_id: str) -> str:
+    """Return the Hugging Face filename to probe when checking local cache presence."""
+    return ONNX_MODEL_FILENAME if model_id == ONNX_MODEL_ID else "config.json"
 
 MODEL_INPUT_SIZE: tuple[int, int] = (224, 224)
 MULTI_CROP_SIZE = 512

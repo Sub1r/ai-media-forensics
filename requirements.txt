@@ -2,6 +2,7 @@
 streamlit>=1.50.0
 torch>=2.2.0
 transformers>=4.45.0
+onnxruntime>=1.18.0
 huggingface-hub>=0.25.0
 pydantic>=2.7.0
 pillow>=10.3.0

@@ -7,6 +7,7 @@ import warnings
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+import numpy as np
 import requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -53,14 +54,44 @@ def cap_image_max_side(image: Image.Image, max_side: int) -> Image.Image:
     return resized
 
 
-def normalize_image(image: Image.Image) -> Image.Image:
-    """Normalize EXIF orientation and convert RGBA/grayscale/palette images to RGB.
+def _preserve_metadata(
+    src: Image.Image,
+    dst: Image.Image,
+    *,
+    orig_format: str | None = None,
+    orig_info: dict | None = None,
+    orig_quant: Any = None,
+) -> Image.Image:
+    """Re-attach non-conflicting format, info, and JPEG quantization metadata to `dst`."""
+    fmt = orig_format if orig_format is not None else getattr(src, "format", None)
+    info = orig_info if orig_info is not None else dict(getattr(src, "info", {}) or {})
+    quant = orig_quant if orig_quant is not None else getattr(src, "quantization", None)
 
-    Preserves non-conflicting metadata (`format`, `info`, and JPEG `quantization`)
-    on the returned RGB image so downstream forensic audits inspect original traits.
+    if fmt:
+        dst.format = fmt
+    for key, value in info.items():
+        if key not in ("transparency", "icc_profile"):
+            dst.info[key] = value
+    if quant:
+        dst.quantization = quant
+    return dst
+
+
+def normalize_image(image: Image.Image) -> Image.Image:
+    """Normalize animated first-frame, EXIF orientation, alpha, CMYK, palette, and grayscale to RGB.
+
+    - Composites RGBA/LA/PA/transparent-P over neutral gray `(128, 128, 128)`.
+    - Preserves non-conflicting metadata (`format`, `info`, JPEG `quantization`).
     """
     if image is None:
         raise ImageLoadError("Received empty image object.")
+
+    # Pin animated GIF/WEBP inputs to their first frame
+    if getattr(image, "is_animated", False):
+        try:
+            image.seek(0)
+        except Exception:
+            pass
 
     orig_format = getattr(image, "format", None)
     orig_info = dict(getattr(image, "info", {}) or {})
@@ -73,25 +104,36 @@ def normalize_image(image: Image.Image) -> Image.Image:
         oriented = image
 
     mode = oriented.mode
-    if mode in ("RGBA", "LA") or (mode == "P" and "transparency" in oriented.info):
+    if mode in ("RGBA", "LA", "PA") or (
+        mode == "P" and "transparency" in oriented.info
+    ):
         rgba = oriented.convert("RGBA")
-        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        background = Image.new("RGBA", rgba.size, (128, 128, 128, 255))
         composited = Image.alpha_composite(background, rgba)
         rgb = composited.convert("RGB")
+    elif mode.startswith("I;16"):
+        arr16 = np.asarray(oriented, dtype=np.float32)
+        arr8 = np.clip(arr16 / 257.0, 0.0, 255.0).astype(np.uint8)
+        rgb = Image.fromarray(arr8, mode="L").convert("RGB")
     elif mode != "RGB":
         rgb = oriented.convert("RGB")
     else:
         rgb = oriented.copy()
 
-    if orig_format:
-        rgb.format = orig_format
-    for key, value in orig_info.items():
-        if key not in ("transparency", "icc_profile"):
-            rgb.info[key] = value
-    if orig_quant:
-        rgb.quantization = orig_quant
+    # Preserve non-conflicting metadata; take EXIF from `oriented` so cleared Orientation isn't restored
+    merged_info = dict(orig_info)
+    if "exif" in getattr(oriented, "info", {}):
+        merged_info["exif"] = oriented.info["exif"]
+    else:
+        merged_info.pop("exif", None)
 
-    return rgb
+    return _preserve_metadata(
+        oriented,
+        rgb,
+        orig_format=orig_format,
+        orig_info=merged_info,
+        orig_quant=orig_quant,
+    )
 
 
 def load_image_from_bytes(
@@ -135,15 +177,36 @@ def load_image_from_bytes(
     if detected_format not in ("JPEG", "PNG", "WEBP", "BMP", "TIFF", "GIF"):
         raise ImageLoadError(f"Unsupported image format: {detected_format}.")
 
-    # Second pass: full pixel decode, normalization, and working-resolution capping
+    # Second pass: full pixel decode (first frame + EXIF transpose), RGB normalization, and size cap
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(data)) as img:
+                if getattr(img, "is_animated", False):
+                    img.seek(0)
                 img.load()
                 if img.width <= 0 or img.height <= 0:
                     raise ImageLoadError("Image has invalid zero dimensions.")
-                normalized = normalize_image(img)
+                orig_format = getattr(img, "format", None)
+                orig_info = dict(getattr(img, "info", {}) or {})
+                orig_quant = getattr(img, "quantization", None)
+                try:
+                    transposed = ImageOps.exif_transpose(img)
+                except Exception:
+                    transposed = img
+                merged_info = dict(orig_info)
+                if "exif" in getattr(transposed, "info", {}):
+                    merged_info["exif"] = transposed.info["exif"]
+                else:
+                    merged_info.pop("exif", None)
+                _preserve_metadata(
+                    img,
+                    transposed,
+                    orig_format=orig_format,
+                    orig_info=merged_info,
+                    orig_quant=orig_quant,
+                )
+                normalized = normalize_image(transposed)
     except ImageLoadError:
         raise
     except (

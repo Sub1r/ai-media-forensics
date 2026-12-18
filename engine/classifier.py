@@ -1,4 +1,4 @@
-"""Multi-crop, disagreement-aware 2-model Hugging Face vision detector with attribution."""
+"""Multi-crop, disagreement-aware vision detector ensemble (ONNX ViT-S/16 + SigLIP)."""
 
 from __future__ import annotations
 
@@ -8,17 +8,18 @@ import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import torch
-from huggingface_hub import try_to_load_from_cache
+from huggingface_hub import hf_hub_download, try_to_load_from_cache
 from PIL import Image
 from scipy.ndimage import gaussian_filter
-from transformers import AutoImageProcessor, AutoModelForImageClassification
 
 import config
 from engine.schemas import ModelDiagnostic
+
+if TYPE_CHECKING:
+    import torch
 
 logger = logging.getLogger(__name__)
 _MODEL_LOAD_LOCK = Lock()
@@ -26,12 +27,13 @@ _MODEL_LOAD_LOCK = Lock()
 
 @dataclass(frozen=True)
 class DetectorBundle:
-    """Loaded Hugging Face image processor, classification model, and device."""
+    """Loaded vision detector session/model bundle (ONNX Runtime or PyTorch)."""
 
     model_id: str
     processor: Any
     model: Any
     device: str
+    backend: str = "torch"
 
 
 @dataclass(frozen=True)
@@ -66,9 +68,10 @@ class ClassifierOutput:
 
 
 def is_model_cached(model_id: str = config.DEFAULT_MODEL_ID) -> bool:
-    """Return True if the model config is already present in the local Hugging Face cache."""
+    """Return True if the model weights/config are already present in the local Hugging Face cache."""
     try:
-        cached_path = try_to_load_from_cache(repo_id=model_id, filename="config.json")
+        filename = config.get_model_cache_check_filename(model_id)
+        cached_path = try_to_load_from_cache(repo_id=model_id, filename=filename)
         return isinstance(cached_path, str)
     except Exception:
         return False
@@ -82,6 +85,8 @@ def are_ensemble_models_cached(
 
 
 def _select_device() -> str:
+    import torch
+
     if torch.cuda.is_available():
         return "cuda"
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
@@ -89,34 +94,68 @@ def _select_device() -> str:
     return "cpu"
 
 
-@lru_cache(maxsize=2)
-def _load_cached_bundle(model_id: str) -> DetectorBundle:
-    with _MODEL_LOAD_LOCK:
-        low_mem = config.is_cloud_low_memory()
-        if low_mem:
-            torch.set_num_threads(2)
+def _load_onnx_bundle(model_id: str, low_mem: bool) -> DetectorBundle:
+    """Load an ONNX image classifier session via CPUExecutionProvider without importing PyTorch."""
+    import onnxruntime as ort
 
-        device = _select_device()
-        processor = AutoImageProcessor.from_pretrained(model_id)
-        load_kwargs: dict[str, Any] = {}
-        if low_mem:
-            load_kwargs["low_cpu_mem_usage"] = True
-        model = AutoModelForImageClassification.from_pretrained(model_id, **load_kwargs)
-        model.eval()
-        model.to(device)
-        for param in model.parameters():
-            param.requires_grad_(False)
-        return DetectorBundle(
-            model_id=model_id,
-            processor=processor,
-            model=model,
-            device=device,
-        )
+    model_path = hf_hub_download(repo_id=model_id, filename=config.ONNX_MODEL_FILENAME)
+    sess_options = ort.SessionOptions()
+    if low_mem:
+        sess_options.intra_op_num_threads = 2
+        sess_options.inter_op_num_threads = 1
+
+    session = ort.InferenceSession(
+        model_path,
+        sess_options=sess_options,
+        providers=["CPUExecutionProvider"],
+    )
+    return DetectorBundle(
+        model_id=model_id,
+        processor=None,
+        model=session,
+        device="cpu",
+        backend="onnx",
+    )
+
+
+def _load_torch_bundle(model_id: str, low_mem: bool) -> DetectorBundle:
+    """Lazy-import PyTorch and Transformers only when loading a PyTorch backbone."""
+    import torch
+    from transformers import AutoImageProcessor, AutoModelForImageClassification
+
+    if low_mem:
+        torch.set_num_threads(2)
+
+    device = _select_device()
+    processor = AutoImageProcessor.from_pretrained(model_id)
+    load_kwargs: dict[str, Any] = {}
+    if low_mem:
+        load_kwargs["low_cpu_mem_usage"] = True
+    model = AutoModelForImageClassification.from_pretrained(model_id, **load_kwargs)
+    model.eval()
+    model.to(device)
+    for param in model.parameters():
+        param.requires_grad_(False)
+    return DetectorBundle(
+        model_id=model_id,
+        processor=processor,
+        model=model,
+        device=device,
+        backend="torch",
+    )
+
+
+@lru_cache(maxsize=2)
+def _load_cached_bundle(model_id: str, low_mem: bool = False) -> DetectorBundle:
+    with _MODEL_LOAD_LOCK:
+        if model_id == config.ONNX_MODEL_ID:
+            return _load_onnx_bundle(model_id, low_mem=low_mem)
+        return _load_torch_bundle(model_id, low_mem=low_mem)
 
 
 def get_detector_bundle(model_id: str = config.DEFAULT_MODEL_ID) -> DetectorBundle:
     """Public accessor for one cached detector bundle (easy to monkeypatch in tests)."""
-    return _load_cached_bundle(model_id)
+    return _load_cached_bundle(model_id, low_mem=config.is_cloud_low_memory())
 
 
 def _resolve_ensemble_bundles(
@@ -330,8 +369,10 @@ def extract_multi_crops(
     return [(v.name, v.box, v.image) for v in views]
 
 
-def _preprocess_batch(processor: Any, images: list[Image.Image]) -> torch.Tensor:
-    """Preprocess square PIL images without aspect-ratio distortion into one tensor batch."""
+def _preprocess_batch(processor: Any, images: list[Image.Image]) -> "torch.Tensor":
+    """Preprocess square PIL images without aspect-ratio distortion into one PyTorch tensor batch."""
+    import torch
+
     square_images: list[Image.Image] = []
     for im in images:
         if im.width != im.height:
@@ -351,6 +392,142 @@ def _preprocess_batch(processor: Any, images: list[Image.Image]) -> torch.Tensor
             for im in square_images
         ]
         return torch.cat(tensors, dim=0)
+
+
+def preprocess_onnx_batch(
+    images: list[Image.Image],
+    *,
+    short_side: int = config.ONNX_RESIZE_SHORT_SIDE,
+    crop_size: int = config.ONNX_CROP_SIZE,
+) -> np.ndarray:
+    """Preprocess images for detectra-openfake ONNX (shortest edge 440 bilinear, 384 center crop, ImageNet norm)."""
+    mean = np.array(config.ONNX_IMAGENET_MEAN, dtype=np.float32)
+    std = np.array(config.ONNX_IMAGENET_STD, dtype=np.float32)
+    batch = np.empty((len(images), 3, crop_size, crop_size), dtype=np.float32)
+
+    for idx, raw_im in enumerate(images):
+        im = raw_im.convert("RGB") if raw_im.mode != "RGB" else raw_im
+        w, h = im.size
+        min_dim = max(1, min(w, h))
+        scale = short_side / float(min_dim)
+        new_w = max(crop_size, int(round(w * scale)))
+        new_h = max(crop_size, int(round(h * scale)))
+
+        if (w, h) != (new_w, new_h):
+            im = im.resize((new_w, new_h), Image.Resampling.BILINEAR)
+
+        x0 = max(0, (new_w - crop_size) // 2)
+        y0 = max(0, (new_h - crop_size) // 2)
+        cropped = im.crop((x0, y0, x0 + crop_size, y0 + crop_size))
+
+        arr = np.asarray(cropped, dtype=np.float32) / 255.0
+        arr = (arr - mean) / std
+        batch[idx] = np.transpose(arr, (2, 0, 1))
+
+    return np.ascontiguousarray(batch, dtype=np.float32)
+
+
+def platt_scale_onnx_logits(
+    logits: np.ndarray | float,
+    slope: float = config.ONNX_PLATT_SLOPE,
+    intercept: float = config.ONNX_PLATT_INTERCEPT,
+) -> np.ndarray:
+    """Apply Platt calibration sigmoid(slope * logit + intercept) safely without overflow."""
+    z = np.asarray(logits, dtype=np.float64) * float(slope) + float(intercept)
+    z_clipped = np.clip(z, -60.0, 60.0)
+    probs = np.where(
+        z_clipped >= 0.0,
+        1.0 / (1.0 + np.exp(-z_clipped)),
+        np.exp(z_clipped) / (1.0 + np.exp(z_clipped)),
+    )
+    return probs.astype(np.float32)
+
+
+def _is_onnx_fixed_batch_one(input_shape: Any) -> bool:
+    """Inspect ONNX input tensor shape dynamically; return True when batch dimension is fixed to 1."""
+    if not input_shape or len(input_shape) == 0:
+        return False
+    batch_dim = input_shape[0]
+    return isinstance(batch_dim, int) and not isinstance(batch_dim, bool) and batch_dim == 1
+
+
+def _score_onnx_bundle(
+    bundle: DetectorBundle,
+    view_images: list[Image.Image],
+    low_mem: bool,
+) -> tuple[list[float], str]:
+    """Run ONNX InferenceSession across all views without touching PyTorch."""
+    session = bundle.model
+    inputs_meta = session.get_inputs()
+    outputs_meta = session.get_outputs()
+    input_name = inputs_meta[0].name if inputs_meta else "pixel_values"
+    input_shape = getattr(inputs_meta[0], "shape", None) if inputs_meta else None
+    output_name = outputs_meta[0].name if outputs_meta else "logits"
+
+    if _is_onnx_fixed_batch_one(input_shape):
+        batch_limit = 1
+    elif low_mem:
+        batch_limit = max(1, config.CLOUD_MINI_BATCH_SIZE)
+    else:
+        batch_limit = max(1, len(view_images))
+
+    view_ai_probs: list[float] = []
+    for start in range(0, len(view_images), batch_limit):
+        chunk_imgs = view_images[start : start + batch_limit]
+        batch_arr = preprocess_onnx_batch(chunk_imgs)
+        raw_out = session.run([output_name], {input_name: batch_arr})[0]
+        arr = np.asarray(raw_out, dtype=np.float32)
+
+        if arr.ndim == 2 and arr.shape[1] == 2:
+            # Softmax fallback if a dual-class ONNX export is supplied
+            shifted = arr - np.max(arr, axis=1, keepdims=True)
+            exp = np.exp(shifted)
+            probs = exp[:, 0] / np.maximum(np.sum(exp, axis=1), 1e-8)
+            view_ai_probs.extend(float(p) for p in probs)
+        else:
+            probs = platt_scale_onnx_logits(arr.reshape(-1))
+            view_ai_probs.extend(float(p) for p in probs.reshape(-1))
+
+        del batch_arr, raw_out, arr, probs
+
+    if low_mem:
+        gc.collect()
+
+    return view_ai_probs, "onnx:1:ai (Platt)"
+
+
+def _score_torch_bundle(
+    bundle: DetectorBundle,
+    view_images: list[Image.Image],
+    low_mem: bool,
+) -> tuple[list[float], str]:
+    """Run PyTorch/Transformers backbone scoring with lazy PyTorch import."""
+    import torch
+
+    id2label = getattr(getattr(bundle.model, "config", None), "id2label", {}) or {}
+    batch_limit = max(1, config.CLOUD_MINI_BATCH_SIZE) if low_mem else max(1, len(view_images))
+    view_ai_probs: list[float] = []
+    ai_label_str = ""
+
+    for start in range(0, len(view_images), batch_limit):
+        chunk_imgs = view_images[start : start + batch_limit]
+        batch_tensor = _preprocess_batch(bundle.processor, chunk_imgs).to(bundle.device)
+        with torch.inference_mode():
+            outputs = bundle.model(pixel_values=batch_tensor)
+            logits = outputs.logits
+
+        num_classes = int(logits.shape[-1])
+        ai_idx, _, label_map = resolve_class_indices(id2label, num_classes)
+        ai_label_str = f"{ai_idx}:{label_map[ai_idx]}"
+        probs = torch.softmax(logits.detach(), dim=-1).cpu().numpy()
+        view_ai_probs.extend(float(probs[i, ai_idx]) for i in range(len(chunk_imgs)))
+
+        del batch_tensor, outputs, logits, probs
+
+    if low_mem:
+        gc.collect()
+
+    return view_ai_probs, ai_label_str
 
 
 def _aggregate_view_scores(
@@ -405,7 +582,10 @@ def _describe_peak_region(saliency_norm: np.ndarray) -> str:
 
 
 def _compute_view_saliency(bundle: DetectorBundle, view_img: Image.Image) -> np.ndarray | None:
-    """Backpropagate AI margin logit on a single view to extract spatial pixel gradients."""
+    """Backpropagate AI margin logit on a single PyTorch view to extract spatial pixel gradients."""
+    if bundle.backend != "torch":
+        return None
+
     inputs = _preprocess_batch(bundle.processor, [view_img])
     pixel_values = inputs.to(bundle.device).clone().detach()
     pixel_values.requires_grad_(True)
@@ -556,30 +736,18 @@ def predict_with_attribution(
     best_model_score = -1.0
     best_view_idx = 0
     best_view_score = -1.0
-    chunk_size = config.CLOUD_MINI_BATCH_SIZE if low_mem else len(view_images)
 
     for bundle in bundles:
-        id2label = getattr(getattr(bundle.model, "config", None), "id2label", {}) or {}
-        view_ai_probs: list[float] = []
-        ai_label_str = ""
-
-        for start in range(0, len(view_images), max(1, chunk_size)):
-            chunk_imgs = view_images[start : start + max(1, chunk_size)]
-            batch_tensor = _preprocess_batch(bundle.processor, chunk_imgs).to(bundle.device)
-            with torch.inference_mode():
-                outputs = bundle.model(pixel_values=batch_tensor)
-                logits = outputs.logits
-
-            num_classes = int(logits.shape[-1])
-            ai_idx, _, label_map = resolve_class_indices(id2label, num_classes)
-            ai_label_str = f"{ai_idx}:{label_map[ai_idx]}"
-            probs = torch.softmax(logits.detach(), dim=-1).cpu().numpy()
-            view_ai_probs.extend(float(probs[i, ai_idx]) for i in range(len(chunk_imgs)))
-
-            del batch_tensor, outputs, logits, probs
-
-        if low_mem:
-            gc.collect()
+        if bundle.backend == "onnx" or (
+            bundle.model_id == config.ONNX_MODEL_ID and hasattr(bundle.model, "run")
+        ):
+            view_ai_probs, ai_label_str = _score_onnx_bundle(
+                bundle, view_images, low_mem=low_mem
+            )
+        else:
+            view_ai_probs, ai_label_str = _score_torch_bundle(
+                bundle, view_images, low_mem=low_mem
+            )
 
         global_probs = [view_ai_probs[i] for i in global_indices]
         detail_probs = [view_ai_probs[i] for i in detail_indices]
@@ -588,7 +756,9 @@ def predict_with_attribution(
             global_probs, detail_probs
         )
 
-        weight = config.ENSEMBLE_BASE_WEIGHTS.get(bundle.model_id, 0.50)
+        weight = config.MODEL_WEIGHTS.get(
+            bundle.model_id, config.ENSEMBLE_BASE_WEIGHTS.get(bundle.model_id, 0.50)
+        )
         model_scores.append((bundle, final_prob, weight))
         model_diagnostics.append(
             ModelDiagnostic(
@@ -637,7 +807,9 @@ def predict_with_attribution(
     }
 
     # Compute attribution only when requested and ensemble AI >= 35%.
-    # In Cloud Low-Memory Mode, project crop scores onto a zero-autograd spatial map.
+    # In Cloud Low-Memory Mode or when the leading model is ONNX, project multi-crop scores
+    # onto a zero-autograd spatial map (avoiding autograd RAM spikes and PyTorch calls).
+    use_crop_saliency = low_mem or (best_bundle.backend != "torch")
     if not compute_heatmap:
         heatmap_image: Image.Image | None = None
         hotspot_coverage = 0.0
@@ -646,7 +818,7 @@ def predict_with_attribution(
         heatmap_image = rgb_image.copy()
         hotspot_coverage = 0.0
         peak_region = "No significant AI trigger regions"
-    elif low_mem:
+    elif use_crop_saliency:
         crop_scores_ordered = [averaged_patches.get(name, ensemble_ai) for name in view_names]
         saliency_map = _build_crop_score_saliency_map(
             rgb_image, views, crop_scores_ordered
