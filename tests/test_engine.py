@@ -1055,3 +1055,70 @@ def test_cloud_low_memory_mode_single_backbone_minibatch_and_zero_autograd(
     monkeypatch.setenv("CLOUD_LOW_MEMORY", "0")
     assert config.is_cloud_low_memory() is False
     assert config.get_active_model_ids() == config.ENSEMBLE_MODEL_IDS
+
+
+def test_cloud_low_memory_caps_4000x3000_working_and_visual_resolutions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Large 4000x3000 input under CLOUD_LOW_MEMORY=1 preserves original dims while capping working & visual maps."""
+    monkeypatch.setenv("CLOUD_LOW_MEMORY", "1")
+    monkeypatch.setattr("engine.analyzer.are_ensemble_models_cached", lambda ids: True)
+
+    seen_input_sizes: list[tuple[int, int]] = []
+    orig_prepare = classifier._prepare_aspect_safe_views
+
+    def _spy_prepare(img: Image.Image, crop_size: int = config.MULTI_CROP_SIZE):
+        seen_input_sizes.append(img.size)
+        return orig_prepare(img, crop_size=crop_size)
+
+    single_model = _DummyVisionModel(
+        ai_logit=2.0, human_logit=-1.0, id2label={0: "ai", 1: "hum"}
+    )
+    single_model.eval()
+    single_bundle = classifier.DetectorBundle(
+        model_id=config.SECONDARY_MODEL_ID,
+        processor=_DummyProcessor(),
+        model=single_model,
+        device="cpu",
+    )
+    monkeypatch.setattr(
+        classifier,
+        "get_detector_bundle",
+        lambda model_id=config.DEFAULT_MODEL_ID: single_bundle,
+    )
+    monkeypatch.setattr(classifier, "_prepare_aspect_safe_views", _spy_prepare)
+
+    # Create a large synthetic 4000x3000 RGB image
+    huge_img = Image.new("RGB", (4000, 3000), (95, 130, 175))
+    report = analyze_frame(
+        huge_img,
+        raw_bytes=None,
+        source_label="huge_4000x3000.png",
+        include_visuals=True,
+        compute_heatmap=True,
+    )
+
+    assert isinstance(report, ForensicReport)
+    # 1. Original dimensions are faithfully preserved in QualityAudit
+    assert report.quality_audit.width == 4000
+    assert report.quality_audit.height == 3000
+    assert report.quality_audit.original_width == 4000
+    assert report.quality_audit.original_height == 3000
+    assert report.quality_audit.megapixels == 12.0
+
+    # 2. Working image passed into classifier & forensic checks was capped to <= 1440px (1440x1080)
+    assert report.quality_audit.working_width == 1440
+    assert report.quality_audit.working_height == 1080
+    assert seen_input_sizes and max(seen_input_sizes[0]) == 1440
+
+    # 3. All returned visual proof maps are capped to <= 960px on longest side
+    assert report.visuals is not None
+    for vis_name in ("original_image", "heatmap_image", "fft_image", "ela_image"):
+        vis_img = getattr(report.visuals, vis_name)
+        assert vis_img is not None, f"{vis_name} should not be None"
+        assert max(vis_img.size) <= 960, f"{vis_name} exceeded 960px cap: {vis_img.size}"
+
+    # 4. Also verify >20MB upload guardrail rejects oversized byte payload immediately
+    oversized = b"0" * (config.MAX_IMAGE_SIZE_BYTES + 1)
+    with pytest.raises(ImageLoadError, match="20 MB"):
+        load_image_from_bytes(oversized, "too_big.png")

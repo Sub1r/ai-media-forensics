@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import html
 from pathlib import Path
 
@@ -115,6 +116,11 @@ def _cache_detector_resource(model_id: str):
 
 
 def _run_forensic_pipeline(loaded: LoadedImage) -> None:
+    # Free previous report bitmaps before running a new scan
+    if "forensic_report" in st.session_state:
+        st.session_state.pop("forensic_report", None)
+    gc.collect()
+
     active_ids = config.get_active_model_ids()
     ensemble_cached = _are_models_cached_fast(active_ids)
 
@@ -446,8 +452,10 @@ def _render_visual_proof_explorer(report: ForensicReport) -> None:
         )
 
     with tab_meta:
+        orig_w = audit.original_width or audit.width
+        orig_h = audit.original_height or audit.height
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Dimensions", f"{audit.width} × {audit.height}")
+        m1.metric("Dimensions", f"{orig_w} × {orig_h}")
         m2.metric("Format", audit.format)
         m3.metric(
             "Est. JPEG Quality",
@@ -461,6 +469,15 @@ def _render_visual_proof_explorer(report: ForensicReport) -> None:
             if audit.bits_per_pixel is not None
             else "N/A",
         )
+        if (
+            audit.working_width
+            and audit.working_height
+            and (audit.working_width != orig_w or audit.working_height != orig_h)
+        ):
+            st.caption(
+                f"Working analysis resolution capped at {audit.working_width} × {audit.working_height} "
+                f"to conserve memory (original upload: {orig_w} × {orig_h})."
+            )
 
         p1, p2, p3, p4 = st.columns(4)
         p1.metric("Provenance State", audit.provenance_state)
@@ -553,31 +570,40 @@ def main() -> None:
             help=f"Maximum supported file size: {config.MAX_IMAGE_SIZE_MB} MB.",
         )
         if uploaded_file is not None:
-            col_prev, col_act = st.columns([1, 2])
-            raw_bytes = uploaded_file.getvalue()
-            try:
-                loaded_upload = load_image_from_bytes(
-                    raw_bytes, source_label=uploaded_file.name
+            if uploaded_file.size > config.MAX_IMAGE_SIZE_BYTES:
+                st.error(
+                    f"Uploaded file is {uploaded_file.size / (1024 * 1024):.1f} MB, which exceeds "
+                    f"the {config.MAX_IMAGE_SIZE_MB} MB safety limit. Please upload a smaller file."
                 )
-                with col_prev:
-                    st.image(
-                        loaded_upload.image,
-                        caption=f"{uploaded_file.name} ({loaded_upload.image.width}×{loaded_upload.image.height})",
-                        width="stretch",
+            else:
+                col_prev, col_act = st.columns([1, 2])
+                raw_bytes = uploaded_file.getvalue()
+                try:
+                    loaded_upload = load_image_from_bytes(
+                        raw_bytes, source_label=uploaded_file.name
                     )
-                with col_act:
-                    st.markdown(
-                        f"**Ready to inspect:** `{uploaded_file.name}` "
-                        f"({loaded_upload.detected_format}, {len(raw_bytes) / 1024:.1f} KB)"
+                    disp_w, disp_h = (
+                        loaded_upload.original_size or loaded_upload.image.size
                     )
-                    if st.button(
-                        "Run Multi-Signal Forensic Scan",
-                        key="analyze_upload_btn",
-                        type="primary",
-                    ):
-                        _run_forensic_pipeline(loaded_upload)
-            except ImageLoadError as exc:
-                st.error(str(exc))
+                    with col_prev:
+                        st.image(
+                            loaded_upload.image,
+                            caption=f"{uploaded_file.name} ({disp_w}×{disp_h})",
+                            width="stretch",
+                        )
+                    with col_act:
+                        st.markdown(
+                            f"**Ready to inspect:** `{uploaded_file.name}` "
+                            f"({loaded_upload.detected_format}, {len(raw_bytes) / 1024:.1f} KB)"
+                        )
+                        if st.button(
+                            "Run Multi-Signal Forensic Scan",
+                            key="analyze_upload_btn",
+                            type="primary",
+                        ):
+                            _run_forensic_pipeline(loaded_upload)
+                except ImageLoadError as exc:
+                    st.error(str(exc))
 
     with tab_url:
         url_input = st.text_input(

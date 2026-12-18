@@ -62,6 +62,10 @@ class QualityAudit(BaseModel):
 
     width: int = Field(..., gt=0)
     height: int = Field(..., gt=0)
+    original_width: int | None = Field(default=None, gt=0)
+    original_height: int | None = Field(default=None, gt=0)
+    working_width: int | None = Field(default=None, gt=0)
+    working_height: int | None = Field(default=None, gt=0)
     megapixels: float = Field(..., ge=0.0)
     format: str = Field(default="UNKNOWN")
     color_mode: str = Field(default="RGB")

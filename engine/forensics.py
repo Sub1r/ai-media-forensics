@@ -13,6 +13,7 @@ from typing import Any
 import exifread
 import numpy as np
 from PIL import ExifTags, Image
+from scipy import fft as scipy_fft
 from scipy.ndimage import median_filter
 
 import config
@@ -157,33 +158,48 @@ def _analyze_noise_residual(gray: np.ndarray) -> dict[str, float]:
     }
 
 
+def _resize_gray_max_side(gray_pil: Image.Image, max_side: int) -> Image.Image:
+    cur_max = max(gray_pil.size)
+    if cur_max <= max_side:
+        return gray_pil
+    scale = max_side / float(cur_max)
+    resized = (
+        max(32, int(round(gray_pil.width * scale))),
+        max(32, int(round(gray_pil.height * scale))),
+    )
+    return gray_pil.resize(resized, Image.Resampling.BILINEAR)
+
+
 def analyze_fft(
     image: Image.Image,
     is_heavily_compressed: bool = False,
     is_low_resolution: bool = False,
 ) -> FFTAnalysisResult:
-    """Compute 2D FFT spectrum and high-pass noise residual with asymmetric AI scoring."""
-    gray_pil = image.convert("L")
-    max_side = max(gray_pil.size)
-    if max_side > 1024:
-        scale = 1024.0 / max_side
-        resized = (
-            max(32, int(round(gray_pil.width * scale))),
-            max(32, int(round(gray_pil.height * scale))),
-        )
-        gray_pil = gray_pil.resize(resized, Image.Resampling.BILINEAR)
+    """Compute 2D FFT spectrum (<=768px) and noise residual (<=1024px) in float32."""
+    base_gray_pil = image.convert("L")
 
-    gray = np.asarray(gray_pil, dtype=np.float32)
+    # 1. High-pass noise residual on max 1024px float32 grayscale array
+    noise_gray_pil = _resize_gray_max_side(base_gray_pil, config.NOISE_MAX_SIDE)
+    gray_noise = np.asarray(noise_gray_pil, dtype=np.float32)
+    noise_stats = _analyze_noise_residual(gray_noise)
+    del gray_noise, noise_gray_pil
+
+    # 2. 2D FFT on max 768px float32 grayscale array (complex64 via scipy.fft)
+    fft_gray_pil = _resize_gray_max_side(base_gray_pil, config.FFT_MAX_SIDE)
+    gray = np.asarray(fft_gray_pil, dtype=np.float32)
+    del base_gray_pil, fft_gray_pil
+
     h, w = gray.shape
     gray_centered = gray - float(gray.mean())
 
     # 2D Hann window suppresses border wrap-around discontinuities (+ axis artifacts)
     win_y = np.hanning(h).astype(np.float32)
     win_x = np.hanning(w).astype(np.float32)
-    windowed = gray_centered * (win_y[:, None] * win_x[None, :])
+    windowed = (gray_centered * (win_y[:, None] * win_x[None, :])).astype(np.float32)
 
-    fft_shift = np.fft.fftshift(np.fft.fft2(windowed))
+    fft_shift = scipy_fft.fftshift(scipy_fft.fft2(windowed))
     log_mag = np.log1p(np.abs(fft_shift)).astype(np.float32)
+    del fft_shift, windowed, gray_centered, gray, win_y, win_x
 
     # Radial coordinate grid normalized so center = 0 and edge midpoint = 1
     cy, cx = h / 2.0, w / 2.0
@@ -208,6 +224,7 @@ def analyze_fft(
         peak_ratio = float((z_scores > config.FFT_PEAK_ZSCORE_THRESHOLD).mean())
         max_peak_z = float(z_scores.max())
         p999_peak_z = float(np.percentile(z_scores, 99.9))
+        del residuals, z_scores
     else:
         peak_ratio = 0.0
         max_peak_z = 0.0
@@ -218,6 +235,7 @@ def analyze_fft(
     mid_energy = float(log_mag[mid_mask].mean()) if mid_mask.any() else 1.0
     high_energy = float(log_mag[high_mask].mean()) if high_mask.any() else 0.5
     hf_ratio = high_energy / max(mid_energy, 1e-5)
+    del expected_radial, annulus, mid_mask, high_mask, r_norm
 
     # Periodic upsampling checkerboard/grid indicator
     grid_component = float(
@@ -242,8 +260,6 @@ def analyze_fft(
         )
     )
 
-    # High-pass noise residual consistency check
-    noise_stats = _analyze_noise_residual(gray)
     noise_anomaly = noise_stats["noise_anomaly"]
 
     # Combined asymmetric anomaly: baseline starts near neutral (~0.46) and rises on anomalies.
@@ -325,17 +341,23 @@ def analyze_fft(
 
 
 def analyze_ela(image: Image.Image) -> ELAAnalysisResult:
-    """Re-save at 90% JPEG quality in memory and score localized error-level divergence."""
+    """Re-save at 90% JPEG quality on a capped RGB copy using int16 diff math."""
     rgb = image.convert("RGB")
+    ela_max_side = config.get_ela_max_side()
+    if max(rgb.size) > ela_max_side:
+        rgb.thumbnail((ela_max_side, ela_max_side), Image.Resampling.BILINEAR)
+
     buffer = io.BytesIO()
     rgb.save(buffer, format="JPEG", quality=config.ELA_RESAVE_QUALITY, subsampling=0)
     buffer.seek(0)
     with Image.open(buffer) as resaved_pil:
-        resaved_arr = np.asarray(resaved_pil.convert("RGB"), dtype=np.float32)
+        resaved_arr = np.asarray(resaved_pil.convert("RGB"), dtype=np.int16)
 
-    orig_arr = np.asarray(rgb, dtype=np.float32)
+    orig_arr = np.asarray(rgb, dtype=np.int16)
     diff = np.abs(orig_arr - resaved_arr)
-    pixel_err = diff.mean(axis=2)
+    del orig_arr, resaved_arr, buffer, rgb
+
+    pixel_err = diff.mean(axis=2, dtype=np.float32)
     global_mean_error = float(pixel_err.mean())
 
     h, w = pixel_err.shape
@@ -370,8 +392,12 @@ def analyze_ela(image: Image.Image) -> ELAAnalysisResult:
     adaptive_scale = float(
         np.clip(200.0 / max(p99, 1.0), config.ELA_AMPLIFICATION, 32.0)
     )
-    amplified = np.clip(diff * adaptive_scale, 0, 255).astype(np.uint8)
+    amplified = np.clip(
+        diff.astype(np.float32) * adaptive_scale, 0, 255
+    ).astype(np.uint8)
+    del diff, pixel_err
     ela_img = Image.fromarray(amplified, mode="RGB")
+    del amplified
 
     if localized_score >= 0.58:
         summary = (
@@ -614,7 +640,7 @@ def _extract_exif_dict(
 
     # 5. Pillow info text fields (covers cases where raw_bytes is None)
     for key, val in (image.info or {}).items():
-        if key in ("exif", "icc_profile", "transparency"):
+        if key in ("exif", "icc_profile", "transparency") or str(key).startswith("_"):
             continue
         if isinstance(val, (str, int, float)):
             text = str(val).strip()
@@ -718,9 +744,18 @@ def _detect_ai_provenance_assertions(
 def audit_provenance_and_quality(
     image: Image.Image,
     raw_bytes: bytes | None = None,
+    original_size: tuple[int, int] | None = None,
 ) -> QualityAudit:
-    """Audit resolution, compression quality, EXIF camera provenance, and C2PA/XMP assertions."""
-    width, height = image.size
+    """Audit original resolution, compression quality, EXIF provenance, and C2PA/XMP."""
+    work_width, work_height = image.size
+    if original_size is not None:
+        width, height = int(original_size[0]), int(original_size[1])
+    elif isinstance((image.info or {}).get("_original_size"), (tuple, list)):
+        raw_sz = image.info["_original_size"]
+        width, height = int(raw_sz[0]), int(raw_sz[1])
+    else:
+        width, height = work_width, work_height
+
     min_dim = min(width, height)
     megapixels = round((width * height) / 1_000_000.0, 2)
 
@@ -743,7 +778,11 @@ def audit_provenance_and_quality(
         _estimate_jpeg_quality(image, raw_bytes) if fmt in ("JPEG", "JPG") else None
     )
 
-    gray_std = float(np.asarray(image.convert("L"), dtype=np.float32).std())
+    # Estimate tonal variance on a tiny thumbnail to avoid allocating huge arrays
+    entropy_thumb = image.convert("L")
+    entropy_thumb.thumbnail((256, 256), Image.Resampling.BILINEAR)
+    gray_std = float(np.asarray(entropy_thumb, dtype=np.float32).std())
+    del entropy_thumb
     is_low_entropy = gray_std < config.LOW_VARIANCE_STD_THRESHOLD
     is_low_resolution = min_dim < config.MIN_RELIABLE_DIMENSION
 
@@ -851,6 +890,10 @@ def audit_provenance_and_quality(
     return QualityAudit(
         width=width,
         height=height,
+        original_width=width,
+        original_height=height,
+        working_width=work_width,
+        working_height=work_height,
         megapixels=megapixels,
         format=fmt,
         color_mode=image.mode,

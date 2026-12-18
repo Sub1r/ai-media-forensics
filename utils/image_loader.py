@@ -1,8 +1,9 @@
-"""Safe image ingestion, EXIF orientation handling, and RGB normalization."""
+"""Safe image ingestion, EXIF orientation handling, resolution capping, and RGB normalization."""
 
 from __future__ import annotations
 
 import io
+import warnings
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -11,6 +12,9 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 import config
 
+# Guard Pillow globally against extreme decompression bombs
+Image.MAX_IMAGE_PIXELS = config.MAX_DECOMPRESSION_PIXELS
+
 
 class ImageLoadError(ValueError):
     """Raised when an uploaded file or URL cannot be safely decoded as an image."""
@@ -18,12 +22,35 @@ class ImageLoadError(ValueError):
 
 @dataclass(frozen=True)
 class LoadedImage:
-    """Container holding the normalized RGB image, original bytes, and source metadata."""
+    """Container holding the working RGB image, original bytes, and original dimensions."""
 
     image: Image.Image
     raw_bytes: bytes
     source_label: str
     detected_format: str
+    original_size: tuple[int, int] | None = None
+
+
+def cap_image_max_side(image: Image.Image, max_side: int) -> Image.Image:
+    """Downscale image in-place copy if longest side exceeds `max_side`, preserving metadata."""
+    if max_side <= 0 or max(image.size) <= max_side:
+        return image
+
+    orig_format = getattr(image, "format", None)
+    orig_info = dict(getattr(image, "info", {}) or {})
+    orig_quant = getattr(image, "quantization", None)
+
+    resized = image.copy()
+    resized.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+
+    if orig_format:
+        resized.format = orig_format
+    for key, value in orig_info.items():
+        if key not in ("transparency", "icc_profile"):
+            resized.info[key] = value
+    if orig_quant:
+        resized.quantization = orig_quant
+    return resized
 
 
 def normalize_image(image: Image.Image) -> Image.Image:
@@ -70,8 +97,10 @@ def normalize_image(image: Image.Image) -> Image.Image:
 def load_image_from_bytes(
     data: bytes,
     source_label: str = "Uploaded Image",
+    *,
+    max_working_side: int | None = None,
 ) -> LoadedImage:
-    """Validate and decode raw image bytes into a normalized RGB image."""
+    """Validate and decode raw image bytes into an aspect-capped working RGB image."""
     if not data:
         raise ImageLoadError("The provided image file is empty.")
 
@@ -80,34 +109,67 @@ def load_image_from_bytes(
             f"Image exceeds maximum allowed size of {config.MAX_IMAGE_SIZE_MB} MB."
         )
 
-    # First pass: structural validation without keeping handle open
+    # First pass: structural validation & decompression-bomb check before pixel allocation
     try:
-        with Image.open(io.BytesIO(data)) as probe:
-            detected_format = (probe.format or "UNKNOWN").upper()
-            probe.verify()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as probe:
+                detected_format = (probe.format or "UNKNOWN").upper()
+                if probe.width * probe.height > config.MAX_DECOMPRESSION_PIXELS:
+                    raise ImageLoadError(
+                        "Image pixel count exceeds safe memory decoding limits."
+                    )
+                probe.verify()
+    except ImageLoadError:
+        raise
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as exc:
+        raise ImageLoadError(
+            f"Image exceeds safe pixel decompression limits: {exc}"
+        ) from exc
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
         raise ImageLoadError(f"Unsupported or corrupted image file: {exc}") from exc
 
     if detected_format not in ("JPEG", "PNG", "WEBP", "BMP", "TIFF", "GIF"):
         raise ImageLoadError(f"Unsupported image format: {detected_format}.")
 
-    # Second pass: full pixel decode and normalization
+    # Second pass: full pixel decode, normalization, and working-resolution capping
     try:
-        with Image.open(io.BytesIO(data)) as img:
-            img.load()
-            if img.width <= 0 or img.height <= 0:
-                raise ImageLoadError("Image has invalid zero dimensions.")
-            normalized = normalize_image(img)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as img:
+                img.load()
+                if img.width <= 0 or img.height <= 0:
+                    raise ImageLoadError("Image has invalid zero dimensions.")
+                normalized = normalize_image(img)
     except ImageLoadError:
         raise
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as exc:
+        raise ImageLoadError(
+            f"Image exceeds safe pixel decompression limits: {exc}"
+        ) from exc
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ImageLoadError(f"Failed to decode image pixels: {exc}") from exc
+
+    orig_size = normalized.size
+    working_cap = (
+        config.get_working_max_side() if max_working_side is None else max_working_side
+    )
+    if max(orig_size) > working_cap:
+        normalized = cap_image_max_side(normalized, working_cap)
+    normalized.info["_original_size"] = orig_size
 
     return LoadedImage(
         image=normalized,
         raw_bytes=data,
         source_label=source_label,
         detected_format=detected_format,
+        original_size=orig_size,
     )
 
 

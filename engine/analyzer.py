@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import time
 import uuid
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ from engine.forensics import (
 )
 from engine.fusion import fuse_forensic_signals
 from engine.schemas import ForensicReport, ForensicVisuals
-from utils.image_loader import normalize_image
+from utils.image_loader import cap_image_max_side, normalize_image
 
 ProgressCallback = Callable[[str, float], None]
 
@@ -48,21 +49,24 @@ def analyze_frame(
 ) -> ForensicReport:
     """Run full multi-signal forensic analysis on one image or video frame.
 
-    Args:
-        image: Input PIL image (RGB/RGBA/grayscale/palette supported).
-        raw_bytes: Optional original encoded bytes for EXIF/C2PA/XMP/JPEG quality audit.
-        progress_callback: Optional callback `(step_label, progress_0_to_1)` for live UI feedback.
-        source_label: Human-readable label describing the image or frame origin.
-        model_id: Primary Hugging Face vision model ID (defaults to 2-model ensemble).
-        include_visuals: Whether to attach generated heatmap/FFT/ELA PIL images to `report.visuals`.
-        compute_heatmap: Whether to compute input-gradient saliency attribution (False skips backprop for fast batch/video scans).
-
-    Returns:
-        Structured `ForensicReport` Pydantic v2 model.
+    Captures original dimensions and raw-byte provenance first, then caps working
+    and visual map resolutions for memory safety on constrained cloud hosts.
     """
     started = time.perf_counter()
+    low_mem = config.is_cloud_low_memory()
 
+    # Preserve original dimensions if load_image_from_bytes already downscaled the input
+    recorded_orig = (getattr(image, "info", {}) or {}).get("_original_size")
     normalized_img = normalize_image(image)
+    if isinstance(recorded_orig, (tuple, list)) and len(recorded_orig) == 2:
+        orig_size = (int(recorded_orig[0]), int(recorded_orig[1]))
+    else:
+        orig_size = normalized_img.size
+
+    # Cap working image resolution before heavy transforms and vision inference
+    working_cap = config.get_working_max_side()
+    if max(normalized_img.size) > working_cap:
+        normalized_img = cap_image_max_side(normalized_img, working_cap)
 
     # Step 1: Check/prepare pretrained vision model(s)
     cached = (
@@ -75,19 +79,27 @@ def analyze_frame(
     else:
         _emit_progress(
             progress_callback,
-            "Downloading vision detector ensemble weights on first run — this may take a moment...",
+            "Downloading vision detector weights on first run — this may take a moment...",
             0.14,
         )
 
-    # Step 2: Audit resolution, compression, EXIF, XMP, PNG chunks, and C2PA boxes
+    # Step 2: Audit original resolution, compression, EXIF, XMP, PNG chunks, and C2PA boxes
     _emit_progress(
         progress_callback,
         "Auditing image resolution, compression, EXIF & C2PA/XMP metadata...",
         0.32,
     )
-    quality_audit = audit_provenance_and_quality(normalized_img, raw_bytes=raw_bytes)
+    quality_audit = audit_provenance_and_quality(
+        normalized_img,
+        raw_bytes=raw_bytes,
+        original_size=orig_size,
+    )
+    # Release potentially large raw upload byte buffer once metadata audit finishes
+    raw_bytes = None
+    if low_mem:
+        gc.collect()
 
-    # Step 3: Compute independent non-ML forensic transforms (2D FFT + Noise Residual + ELA)
+    # Step 3: Compute memory-capped non-ML forensic transforms (2D FFT + Noise Residual + ELA)
     _emit_progress(
         progress_callback,
         "Computing 2D FFT spectrum, high-pass noise residual & 90% JPEG ELA...",
@@ -99,14 +111,16 @@ def analyze_frame(
         is_low_resolution=quality_audit.is_low_resolution,
     )
     ela_result = analyze_ela(normalized_img)
+    if low_mem:
+        gc.collect()
 
-    # Step 4: Run batched multi-crop vision ensemble & optional gradient attribution
+    # Step 4: Run aspect-safe vision detector & optional attribution overlay
     _emit_progress(
         progress_callback,
         (
-            "Running batched vision ensemble & generating attribution heatmap..."
+            "Running vision detector & generating attribution heatmap..."
             if compute_heatmap
-            else "Running batched vision ensemble (fast mode)..."
+            else "Running vision detector (fast mode)..."
         ),
         0.78,
     )
@@ -115,6 +129,8 @@ def analyze_frame(
         model_id=model_id,
         compute_heatmap=compute_heatmap,
     )
+    if low_mem:
+        gc.collect()
 
     # Step 5: Fuse multi-signal evidence into calibrated verdict & reasoning
     _emit_progress(
@@ -130,16 +146,21 @@ def analyze_frame(
     )
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
-    visuals = (
-        ForensicVisuals(
-            original_image=normalized_img,
-            heatmap_image=classifier_output.heatmap_image,
-            fft_image=fft_result.spectrum_image,
-            ela_image=ela_result.ela_image,
+
+    if include_visuals:
+        vis_cap = config.get_visual_max_side()
+        visuals: ForensicVisuals | None = ForensicVisuals(
+            original_image=cap_image_max_side(normalized_img, vis_cap),
+            heatmap_image=(
+                cap_image_max_side(classifier_output.heatmap_image, vis_cap)
+                if classifier_output.heatmap_image is not None
+                else None
+            ),
+            fft_image=cap_image_max_side(fft_result.spectrum_image, vis_cap),
+            ela_image=cap_image_max_side(ela_result.ela_image, vis_cap),
         )
-        if include_visuals
-        else None
-    )
+    else:
+        visuals = None
 
     report = ForensicReport(
         report_id=uuid.uuid4().hex[:12],

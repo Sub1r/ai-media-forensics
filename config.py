@@ -80,7 +80,30 @@ HUMAN_LABEL_KEYWORDS: tuple[str, ...] = (
 SUPPORTED_EXTENSIONS: tuple[str, ...] = ("jpg", "jpeg", "png", "webp")
 MAX_IMAGE_SIZE_MB = 20
 MAX_IMAGE_SIZE_BYTES = MAX_IMAGE_SIZE_MB * 1024 * 1024
+MAX_DECOMPRESSION_PIXELS = 85_000_000
 URL_TIMEOUT_SECONDS = 15
+
+# Resolution & memory caps (cloud ~1 GB RAM vs. local)
+WORKING_MAX_SIDE_CLOUD = 1440
+WORKING_MAX_SIDE_LOCAL = 2400
+FFT_MAX_SIDE = 768
+NOISE_MAX_SIDE = 1024
+ELA_MAX_SIDE_CLOUD = 1024
+ELA_MAX_SIDE_LOCAL = 1600
+VISUAL_MAX_SIDE_CLOUD = 960
+VISUAL_MAX_SIDE_LOCAL = 1280
+
+
+def get_working_max_side() -> int:
+    return WORKING_MAX_SIDE_CLOUD if is_cloud_low_memory() else WORKING_MAX_SIDE_LOCAL
+
+
+def get_ela_max_side() -> int:
+    return ELA_MAX_SIDE_CLOUD if is_cloud_low_memory() else ELA_MAX_SIDE_LOCAL
+
+
+def get_visual_max_side() -> int:
+    return VISUAL_MAX_SIDE_CLOUD if is_cloud_low_memory() else VISUAL_MAX_SIDE_LOCAL
 
 # Quality & Reliability Guardrail Thresholds
 MIN_RELIABLE_DIMENSION = 256
